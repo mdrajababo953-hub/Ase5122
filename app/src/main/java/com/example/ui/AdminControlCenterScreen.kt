@@ -489,8 +489,10 @@ internal fun AdminControlCenterScreen(
             modifier = Modifier.fillMaxWidth(),
           ) {
             Row(
-              modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-              horizontalArrangement = Arrangement.SpaceBetween,
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+              horizontalArrangement = Arrangement.spacedBy(10.dp),
               verticalAlignment = Alignment.CenterVertically,
             ) {
               Text(
@@ -501,8 +503,13 @@ internal fun AdminControlCenterScreen(
               )
               Text(
                 text = "Dismiss",
-                style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
+                style = MaterialTheme.typography.labelSmall.copy(
+                  fontSize = 10.sp,
+                  fontWeight = FontWeight.Bold,
+                ),
                 color = ElectricCyan,
+                maxLines = 1,
+                softWrap = false,
               )
             }
           }

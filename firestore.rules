@@ -53,6 +53,20 @@ service cloud.firestore {
       return 'e61aa7c5bc673b7b4a4d7a5ab3159f062596146baf36490703f97a480642aa47';
     }
 
+    function isSessionMatchingVault(sess) {
+      let v = get(/databases/$(database)/documents/v5_admin_vault/credentials).data;
+      return sess.passHash == v.passwordHash &&
+             sess.passwordVersion == v.passwordVersion;
+    }
+
+    function checkActiveSessionDoc(sess) {
+      return sess.adminEmail == 'mdrajababof234@gmail.com' && (
+        vaultExists()
+          ? isSessionMatchingVault(sess)
+          : (sess.passHash == bootstrapPassHash())
+      );
+    }
+
     function matchesAdminCredentials(emailLower, passHash) {
       return emailLower == 'mdrajababof234@gmail.com' &&
              isValidHex64(passHash) && (
@@ -64,28 +78,31 @@ service cloud.firestore {
 
     function isValidActiveSession(sessionId) {
       return isValidHex64(sessionId) &&
-             exists(/databases/$(database)/documents/v5_admin_sessions/$(sessionId)) && (
-               get(/databases/$(database)/documents/v5_admin_sessions/$(sessionId)).data.adminEmail == 'mdrajababof234@gmail.com' &&
-               (
-                 vaultExists()
-                   ? (
-                       get(/databases/$(database)/documents/v5_admin_sessions/$(sessionId)).data.passHash == vaultData().passwordHash &&
-                       get(/databases/$(database)/documents/v5_admin_sessions/$(sessionId)).data.passwordVersion == vaultData().passwordVersion
-                     )
-                   : (
-                       get(/databases/$(database)/documents/v5_admin_sessions/$(sessionId)).data.passHash == bootstrapPassHash()
-                     )
-               )
-             );
+             exists(/databases/$(database)/documents/v5_admin_sessions/$(sessionId)) &&
+             checkActiveSessionDoc(get(/databases/$(database)/documents/v5_admin_sessions/$(sessionId)).data);
+    }
+
+    function checkAdminOpData(opData, allowedActions) {
+      return opData.action in allowedActions &&
+             isValidActiveSession(opData.sessionId);
+    }
+
+    function checkAdminOp(opId, allowedActions) {
+      return existsAfter(/databases/$(database)/documents/v5_admin_ops/$(opId)) &&
+             checkAdminOpData(getAfter(/databases/$(database)/documents/v5_admin_ops/$(opId)).data, allowedActions);
+    }
+
+    function checkConfigAfterOp(cfgData, allowedActions) {
+      return 'lastOpId' in cfgData &&
+             isValidHex64(cfgData.lastOpId) &&
+             checkAdminOp(cfgData.lastOpId, allowedActions);
     }
 
     function isAdminActionIn(allowedActions) {
       return isGoogleAdmin() || (
-        'lastOpId' in incoming() &&
-        isValidHex64(incoming().lastOpId) &&
-        existsAfter(/databases/$(database)/documents/v5_admin_ops/$(incoming().lastOpId)) &&
-        getAfter(/databases/$(database)/documents/v5_admin_ops/$(incoming().lastOpId)).data.action in allowedActions &&
-        isValidActiveSession(getAfter(/databases/$(database)/documents/v5_admin_ops/$(incoming().lastOpId)).data.sessionId)
+        'lastOpId' in request.resource.data &&
+        isValidHex64(request.resource.data.lastOpId) &&
+        checkAdminOp(request.resource.data.lastOpId, allowedActions)
       );
     }
 
@@ -208,71 +225,71 @@ service cloud.firestore {
              (!('lockedAt' in data) || (data.lockedAt is timestamp && data.lockedAt <= request.time));
     }
 
+    function isOptStr(data, k, maxLen) {
+      let v = data.get(k, '');
+      return v is string && v.size() <= maxLen;
+    }
+
+    function isOptHttpUrl(data, k) {
+      let v = data.get(k, '');
+      return v is string && v.size() <= 500 && (v == '' || v.matches('^https?://.+'));
+    }
+
+    function isOptHttpsUrl(data, k) {
+      let v = data.get(k, '');
+      return v is string && v.size() <= 300 && (v == '' || v.matches('^https://.+'));
+    }
+
+    function isOptPinnedHashes(data) {
+      let v = data.get('pinnedCertHashes', '');
+      return v is string && v.size() <= 300 && (v == '' || v.matches('^[a-f0-9]{64}(,[a-f0-9]{64}){0,3}$'));
+    }
+
     function isValidAppConfig(data) {
-      return (!('maintenanceMode' in data) || data.maintenanceMode is bool) &&
-             (!('maintenanceMessage' in data) || (data.maintenanceMessage is string && data.maintenanceMessage.size() <= 200)) &&
-             (!('vipOnlyLaunch' in data) || data.vipOnlyLaunch is bool) &&
-             (!('terminalInputLocked' in data) || data.terminalInputLocked is bool) &&
-             (!('blockNewRedemptions' in data) || data.blockNewRedemptions is bool) &&
-             (!('allowDismissUpdate' in data) || data.allowDismissUpdate is bool) &&
-             (!('forceUpdateTitle' in data) || (data.forceUpdateTitle is string && data.forceUpdateTitle.size() <= 80)) &&
-             (!('announcement' in data) || (data.announcement is string && data.announcement.size() <= 300)) &&
-             (!('bannerAccent' in data) || data.bannerAccent in ['GOLD', 'CYAN', 'EMERALD', 'CRIMSON']) &&
-             (!('forceUpdateUrl' in data) || (
-               data.forceUpdateUrl is string &&
-               data.forceUpdateUrl.size() <= 500 &&
-               (data.forceUpdateUrl == '' || data.forceUpdateUrl.matches('^https?://.+'))
-             )) &&
-             (!('supportUrl' in data) || (
-               data.supportUrl is string &&
-               data.supportUrl.size() <= 500 &&
-               (data.supportUrl == '' || data.supportUrl.matches('^https?://.+'))
-             )) &&
-             (!('channelUrl' in data) || (
-               data.channelUrl is string &&
-               data.channelUrl.size() <= 500 &&
-               (data.channelUrl == '' || data.channelUrl.matches('^https?://.+'))
-             )) &&
-             (!('appTitleOverride' in data) || (data.appTitleOverride is string && data.appTitleOverride.size() <= 40)) &&
-             (!('appSubtitleOverride' in data) || (data.appSubtitleOverride is string && data.appSubtitleOverride.size() <= 60)) &&
-             (!('terminalFontSizeSp' in data) || (data.terminalFontSizeSp is int && data.terminalFontSizeSp >= 8 && data.terminalFontSizeSp <= 16)) &&
-             (!('maxTerminalLines' in data) || (data.maxTerminalLines is int && data.maxTerminalLines >= 60 && data.maxTerminalLines <= 2000)) &&
-             (!('autoClearTopLogs' in data) || data.autoClearTopLogs is bool) &&
-             (!('terminalLineSpacing' in data) || data.terminalLineSpacing in ['COMPACT', 'NORMAL', 'RELAXED']) &&
-             (!('showLineNumbers' in data) || data.showLineNumbers is bool) &&
-             (!('terminalWordWrap' in data) || data.terminalWordWrap is bool) &&
-             (!('showCopyLogBtn' in data) || data.showCopyLogBtn is bool) &&
-             (!('confirmDeleteAccount' in data) || data.confirmDeleteAccount is bool) &&
-             (!('lightingMode' in data) || data.lightingMode in ['OFF', 'SUBTLE', 'STANDARD', 'TURBO']) &&
-             (!('vipWingsEnabled' in data) || data.vipWingsEnabled is bool) &&
-             (!('vipWelcomeNote' in data) || (data.vipWelcomeNote is string && data.vipWelcomeNote.size() <= 160)) &&
-             (!('macro1Label' in data) || (data.macro1Label is string && data.macro1Label.size() <= 24)) &&
-             (!('macro1Command' in data) || (data.macro1Command is string && data.macro1Command.size() <= 64)) &&
-             (!('macro2Label' in data) || (data.macro2Label is string && data.macro2Label.size() <= 24)) &&
-             (!('macro2Command' in data) || (data.macro2Command is string && data.macro2Command.size() <= 64)) &&
-             (!('showLiveCounter' in data) || data.showLiveCounter is bool) &&
-             (!('allowFloatingWindow' in data) || data.allowFloatingWindow is bool) &&
-             (!('showQuickMacros' in data) || data.showQuickMacros is bool) &&
-             (!('showDeleteAccountBtn' in data) || data.showDeleteAccountBtn is bool) &&
-             (!('autoScrollTerminal' in data) || data.autoScrollTerminal is bool) &&
-             (!('autoClearOnRestart' in data) || data.autoClearOnRestart is bool) &&
-             (!('compactHeaderMode' in data) || data.compactHeaderMode is bool) &&
-             (!('freeVaultVersion' in data) || (data.freeVaultVersion is int && data.freeVaultVersion >= 0)) &&
-             (!('vipVaultVersion' in data) || (data.vipVaultVersion is int && data.vipVaultVersion >= 0)) &&
-             (!('pinnedCertHashes' in data) || (
-               data.pinnedCertHashes is string &&
-               data.pinnedCertHashes.size() <= 300 &&
-               (data.pinnedCertHashes == '' || data.pinnedCertHashes.matches('^[a-f0-9]{64}(,[a-f0-9]{64}){0,3}$'))
-             )) &&
-             (!('vercelApiUrl' in data) || (
-               data.vercelApiUrl is string &&
-               data.vercelApiUrl.size() <= 300 &&
-               (data.vercelApiUrl == '' || data.vercelApiUrl.matches('^https://.+'))
-             )) &&
-             (!('vercelCertPins' in data) || (data.vercelCertPins is string && data.vercelCertPins.size() <= 500)) &&
-             (!('vercelHmacKey' in data) || (data.vercelHmacKey is string && data.vercelHmacKey.size() <= 128)) &&
-             (!('vercelRequestPass' in data) || (data.vercelRequestPass is string && data.vercelRequestPass.size() <= 128)) &&
-             (!('minAppVersionCode' in data) || (data.minAppVersionCode is int && data.minAppVersionCode >= 5)) &&
+      return data.get('maintenanceMode', false) is bool &&
+             data.get('vipOnlyLaunch', false) is bool &&
+             data.get('terminalInputLocked', false) is bool &&
+             data.get('blockNewRedemptions', false) is bool &&
+             data.get('allowDismissUpdate', true) is bool &&
+             data.get('autoClearTopLogs', true) is bool &&
+             data.get('showLineNumbers', false) is bool &&
+             data.get('terminalWordWrap', false) is bool &&
+             data.get('showCopyLogBtn', true) is bool &&
+             data.get('confirmDeleteAccount', true) is bool &&
+             data.get('vipWingsEnabled', true) is bool &&
+             data.get('showLiveCounter', false) is bool &&
+             data.get('allowFloatingWindow', true) is bool &&
+             data.get('showQuickMacros', true) is bool &&
+             data.get('showDeleteAccountBtn', true) is bool &&
+             data.get('autoScrollTerminal', true) is bool &&
+             data.get('autoClearOnRestart', false) is bool &&
+             data.get('compactHeaderMode', false) is bool &&
+             isOptStr(data, 'maintenanceMessage', 200) &&
+             isOptStr(data, 'forceUpdateTitle', 80) &&
+             isOptStr(data, 'announcement', 300) &&
+             data.get('bannerAccent', 'GOLD') in ['GOLD', 'CYAN', 'EMERALD', 'CRIMSON'] &&
+             isOptHttpUrl(data, 'forceUpdateUrl') &&
+             isOptHttpUrl(data, 'supportUrl') &&
+             isOptHttpUrl(data, 'channelUrl') &&
+             isOptStr(data, 'appTitleOverride', 40) &&
+             isOptStr(data, 'appSubtitleOverride', 60) &&
+             data.get('terminalFontSizeSp', 9) is int && data.get('terminalFontSizeSp', 9) >= 8 && data.get('terminalFontSizeSp', 9) <= 16 &&
+             data.get('maxTerminalLines', 120) is int && data.get('maxTerminalLines', 120) >= 60 && data.get('maxTerminalLines', 120) <= 2000 &&
+             data.get('terminalLineSpacing', 'NORMAL') in ['COMPACT', 'NORMAL', 'RELAXED'] &&
+             data.get('lightingMode', 'STANDARD') in ['OFF', 'SUBTLE', 'STANDARD', 'TURBO'] &&
+             isOptStr(data, 'vipWelcomeNote', 160) &&
+             isOptStr(data, 'macro1Label', 24) &&
+             isOptStr(data, 'macro1Command', 64) &&
+             isOptStr(data, 'macro2Label', 24) &&
+             isOptStr(data, 'macro2Command', 64) &&
+             data.get('freeVaultVersion', 0) is int && data.get('freeVaultVersion', 0) >= 0 &&
+             data.get('vipVaultVersion', 0) is int && data.get('vipVaultVersion', 0) >= 0 &&
+             isOptPinnedHashes(data) &&
+             isOptHttpsUrl(data, 'vercelApiUrl') &&
+             isOptStr(data, 'vercelCertPins', 500) &&
+             isOptStr(data, 'vercelHmacKey', 128) &&
+             isOptStr(data, 'vercelRequestPass', 128) &&
+             data.get('minAppVersionCode', 5) is int && data.get('minAppVersionCode', 5) >= 5 &&
              (!('lastOpId' in data) || isValidHex64(data.lastOpId)) &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
@@ -828,12 +845,9 @@ service cloud.firestore {
       allow delete: if (slotId == 'free_slot' || isValidHex64(slotId)) && (
         isGoogleAdmin() || (
           existsAfter(/databases/$(database)/documents/v5_app_config/global) &&
-          'lastOpId' in getAfter(/databases/$(database)/documents/v5_app_config/global).data &&
-          isValidHex64(getAfter(/databases/$(database)/documents/v5_app_config/global).data.lastOpId) &&
-          existsAfter(/databases/$(database)/documents/v5_admin_ops/$(getAfter(/databases/$(database)/documents/v5_app_config/global).data.lastOpId)) &&
-          getAfter(/databases/$(database)/documents/v5_admin_ops/$(getAfter(/databases/$(database)/documents/v5_app_config/global).data.lastOpId)).data.action == 'UPDATE_RUNTIME_VAULT' &&
-          isValidActiveSession(
-            getAfter(/databases/$(database)/documents/v5_admin_ops/$(getAfter(/databases/$(database)/documents/v5_app_config/global).data.lastOpId)).data.sessionId
+          checkConfigAfterOp(
+            getAfter(/databases/$(database)/documents/v5_app_config/global).data,
+            ['UPDATE_RUNTIME_VAULT']
           )
         )
       );

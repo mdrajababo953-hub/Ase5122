@@ -938,4 +938,322 @@ test("V5 Tamper Shield self-ban persists across clean reinstalls and logs Admin 
   await assertSucceeds(gAdmin.collection("v5_blocked_devices").doc(DEVICE_C).delete());
 });
 
+test("V5 Password-Admin can save Vercel Gateway config, pins, secrets, and Vercel Vault atomically", async () => {
+  const client = deviceDb();
+  const past = new Date(Date.now() - 2000);
+  const later = new Date(Date.now() - 500);
+  const passHash = hashAdminPassword(ADMIN_EMAIL, ["Nobita", "@#$", "321"].join(""));
+  const boxId = hashAuthBoxId(passHash);
+  const listToken = randomHex64();
+  const sessionId = randomHex64();
+
+  // Bootstrap Password-Admin session
+  const b1 = client.batch();
+  b1.set(client.collection("v5_admin_vault").doc("credentials"), {
+    adminEmail: ADMIN_EMAIL,
+    passwordHash: passHash,
+    listToken,
+    authBoxId: boxId,
+    passwordVersion: 1,
+    updatedAt: past,
+  });
+  b1.set(client.collection("v5_admin_auth_boxes").doc(boxId), {
+    authBoxId: boxId,
+    adminEmail: ADMIN_EMAIL,
+    listToken,
+    passwordVersion: 1,
+    createdAt: past,
+  });
+  b1.set(client.collection("v5_admin_sessions").doc(sessionId), {
+    sessionId,
+    deviceId: DEVICE_A,
+    deviceName: "Admin Phone",
+    adminEmail: ADMIN_EMAIL,
+    passHash,
+    listToken,
+    passwordVersion: 1,
+    createdAt: past,
+    updatedAt: past,
+  });
+  await assertSucceeds(b1.commit());
+
+  // Mirror exact Kotlin buildConfigPayloadMap() + appendAdminOpIfNeeded("UPDATE_CONFIG", payload)
+  const opId1 = randomHex64();
+  const b2 = client.batch();
+  b2.set(client.collection("v5_admin_ops").doc(opId1), {
+    opId: opId1,
+    sessionId,
+    action: "UPDATE_CONFIG",
+    createdAt: past,
+  });
+  b2.set(client.collection("v5_app_config").doc("global"), {
+    maintenanceMode: false,
+    maintenanceMessage: "",
+    vipOnlyLaunch: false,
+    terminalInputLocked: false,
+    blockNewRedemptions: false,
+    allowDismissUpdate: true,
+    forceUpdateTitle: "",
+    announcement: "",
+    bannerAccent: "GOLD",
+    forceUpdateUrl: "",
+    supportUrl: "",
+    channelUrl: "",
+    appTitleOverride: "",
+    appSubtitleOverride: "",
+    terminalFontSizeSp: 9,
+    maxTerminalLines: 120,
+    autoClearTopLogs: true,
+    terminalLineSpacing: "NORMAL",
+    showLineNumbers: false,
+    terminalWordWrap: false,
+    showCopyLogBtn: true,
+    confirmDeleteAccount: true,
+    lightingMode: "STANDARD",
+    vipWingsEnabled: true,
+    vipWelcomeNote: "",
+    macro1Label: "Input 1",
+    macro1Command: "1",
+    macro2Label: "Input 2",
+    macro2Command: "2",
+    showLiveCounter: false,
+    allowFloatingWindow: true,
+    showQuickMacros: true,
+    showDeleteAccountBtn: true,
+    autoScrollTerminal: true,
+    autoClearOnRestart: false,
+    compactHeaderMode: false,
+    freeVaultVersion: 0,
+    vipVaultVersion: 0,
+    pinnedCertHashes: "",
+    vercelApiUrl: "https://ariyan-glory-pro-v5.vercel.app/api/v5",
+    vercelCertPins: "sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=,sha256/BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+    vercelHmacKey: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    vercelRequestPass: "reqpass_builtin_12345",
+    minAppVersionCode: 5,
+    lastOpId: opId1,
+    updatedAt: past,
+  });
+  await assertSucceeds(b2.commit());
+
+  // Mirror v5_admin_spaces/{listToken}/vault/vercel write
+  await assertSucceeds(
+    client.collection("v5_admin_spaces").doc(listToken).collection("vault").doc("vercel").set({
+      adminSecretEnc: "U2VhbGVkV2ViQWRtaW5QYXNzcG9ydEJsb2I=",
+      secretVersion: 1,
+      updatedAt: past,
+    })
+  );
+
+  // Mirror saveAdminRuntimeVaultPasswords atomic batch (UPDATE_RUNTIME_VAULT)
+  const opId2 = randomHex64();
+  const vipSlotToken = randomHex64();
+  const b3 = client.batch();
+  b3.set(client.collection("v5_admin_ops").doc(opId2), {
+    opId: opId2,
+    sessionId,
+    action: "UPDATE_RUNTIME_VAULT",
+    createdAt: later,
+  });
+  b3.set(client.collection("v5_runtime_vault").doc("free_slot"), {
+    slotId: "free_slot",
+    kind: "FREE",
+    encryptedBlob: "ZnJlZV9lbmNyeXB0ZWRfYmxvYl9hYmM=",
+    vaultVersion: 1,
+    lastOpId: opId2,
+    updatedAt: later,
+  });
+  b3.set(client.collection("v5_runtime_vault").doc(vipSlotToken), {
+    slotId: vipSlotToken,
+    kind: "VIP",
+    encryptedBlob: "dmlwX2VuY3J5cHRlZF9ibG9iX3h5eg==",
+    vaultVersion: 1,
+    lastOpId: opId2,
+    updatedAt: later,
+  });
+  b3.set(client.collection("v5_vercel_vault").doc("secrets"), {
+    sealedVaultBlob: "dmVyY2VsX3NlYWxlZF92YXVsdF9ibG9iXzEyMzQ1",
+    vaultVersion: 1,
+    lastOpId: opId2,
+    updatedAt: later,
+  });
+  b3.set(client.collection("v5_app_config").doc("global"), {
+    maintenanceMode: false,
+    maintenanceMessage: "",
+    vipOnlyLaunch: false,
+    terminalInputLocked: false,
+    blockNewRedemptions: false,
+    allowDismissUpdate: true,
+    forceUpdateTitle: "",
+    announcement: "",
+    bannerAccent: "GOLD",
+    forceUpdateUrl: "",
+    supportUrl: "",
+    channelUrl: "",
+    appTitleOverride: "",
+    appSubtitleOverride: "",
+    terminalFontSizeSp: 9,
+    maxTerminalLines: 120,
+    autoClearTopLogs: true,
+    terminalLineSpacing: "NORMAL",
+    showLineNumbers: false,
+    terminalWordWrap: false,
+    showCopyLogBtn: true,
+    confirmDeleteAccount: true,
+    lightingMode: "STANDARD",
+    vipWingsEnabled: true,
+    vipWelcomeNote: "",
+    macro1Label: "Input 1",
+    macro1Command: "1",
+    macro2Label: "Input 2",
+    macro2Command: "2",
+    showLiveCounter: false,
+    allowFloatingWindow: true,
+    showQuickMacros: true,
+    showDeleteAccountBtn: true,
+    autoScrollTerminal: true,
+    autoClearOnRestart: false,
+    compactHeaderMode: false,
+    freeVaultVersion: 1,
+    vipVaultVersion: 1,
+    pinnedCertHashes: "",
+    vercelApiUrl: "https://ariyan-glory-pro-v5.vercel.app/api/v5",
+    vercelCertPins: "sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=,sha256/BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+    vercelHmacKey: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    vercelRequestPass: "reqpass_builtin_12345",
+    minAppVersionCode: 5,
+    lastOpId: opId2,
+    updatedAt: later,
+  });
+  b3.set(client.collection("v5_admin_spaces").doc(listToken).collection("vault").doc("secrets"), {
+    freeEnc: "ZnJlZV9zZWNyZXRfYWRtaW4=",
+    vipEnc: "dmlwX3NlY3JldF9hZG1pbg==",
+    vipSlotToken,
+    freeVaultVersion: 1,
+    vipVaultVersion: 1,
+    updatedAt: later,
+  });
+  await assertSucceeds(b3.commit());
+
+  // Rotate VIP slot atomically as Password-Admin INCLUDING delete(oldVipSlotToken) (7-doc batch)
+  const opId3 = randomHex64();
+  const vipSlotToken2 = randomHex64();
+  const evenLater = new Date(Date.now() - 100);
+  const b4 = client.batch();
+  b4.set(client.collection("v5_admin_ops").doc(opId3), {
+    opId: opId3,
+    sessionId,
+    action: "UPDATE_RUNTIME_VAULT",
+    createdAt: evenLater,
+  });
+  b4.set(client.collection("v5_runtime_vault").doc("free_slot"), {
+    slotId: "free_slot",
+    kind: "FREE",
+    encryptedBlob: "ZnJlZV9lbmNyeXB0ZWRfYmxvYl92Mg==",
+    vaultVersion: 2,
+    lastOpId: opId3,
+    updatedAt: evenLater,
+  });
+  b4.set(client.collection("v5_runtime_vault").doc(vipSlotToken2), {
+    slotId: vipSlotToken2,
+    kind: "VIP",
+    encryptedBlob: "dmlwX2VuY3J5cHRlZF9ibG9iX3Yy",
+    vaultVersion: 2,
+    lastOpId: opId3,
+    updatedAt: evenLater,
+  });
+  b4.delete(client.collection("v5_runtime_vault").doc(vipSlotToken));
+  b4.set(client.collection("v5_vercel_vault").doc("secrets"), {
+    sealedVaultBlob: "dmVyY2VsX3NlYWxlZF92YXVsdF9ibG9iX3Yy",
+    vaultVersion: 2,
+    lastOpId: opId3,
+    updatedAt: evenLater,
+  });
+  b4.set(client.collection("v5_app_config").doc("global"), {
+    maintenanceMode: false,
+    maintenanceMessage: "",
+    vipOnlyLaunch: false,
+    terminalInputLocked: false,
+    blockNewRedemptions: false,
+    allowDismissUpdate: true,
+    forceUpdateTitle: "",
+    announcement: "",
+    bannerAccent: "GOLD",
+    forceUpdateUrl: "",
+    supportUrl: "",
+    channelUrl: "",
+    appTitleOverride: "",
+    appSubtitleOverride: "",
+    terminalFontSizeSp: 9,
+    maxTerminalLines: 120,
+    autoClearTopLogs: true,
+    terminalLineSpacing: "NORMAL",
+    showLineNumbers: false,
+    terminalWordWrap: false,
+    showCopyLogBtn: true,
+    confirmDeleteAccount: true,
+    lightingMode: "STANDARD",
+    vipWingsEnabled: true,
+    vipWelcomeNote: "",
+    macro1Label: "Input 1",
+    macro1Command: "1",
+    macro2Label: "Input 2",
+    macro2Command: "2",
+    showLiveCounter: false,
+    allowFloatingWindow: true,
+    showQuickMacros: true,
+    showDeleteAccountBtn: true,
+    autoScrollTerminal: true,
+    autoClearOnRestart: false,
+    compactHeaderMode: false,
+    freeVaultVersion: 2,
+    vipVaultVersion: 2,
+    pinnedCertHashes: "",
+    vercelApiUrl: "https://ariyan-glory-pro-v5.vercel.app/api/v5",
+    vercelCertPins: "sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    vercelHmacKey: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    vercelRequestPass: "reqpass_builtin_12345",
+    minAppVersionCode: 5,
+    lastOpId: opId3,
+    updatedAt: evenLater,
+  });
+  b4.set(client.collection("v5_admin_spaces").doc(listToken).collection("vault").doc("secrets"), {
+    freeEnc: "ZnJlZV9zZWNyZXRfYWRtaW5fdjI=",
+    vipEnc: "dmlwX3NlY3JldF9hZG1pbl92Mg==",
+    vipSlotToken: vipSlotToken2,
+    freeVaultVersion: 2,
+    vipVaultVersion: 2,
+    updatedAt: evenLater,
+  });
+  await assertSucceeds(b4.commit());
+
+  // Non-HTTPS vercelApiUrl must fail
+  const opIdBad = randomHex64();
+  const bBad = client.batch();
+  bBad.set(client.collection("v5_admin_ops").doc(opIdBad), {
+    opId: opIdBad,
+    sessionId,
+    action: "UPDATE_CONFIG",
+    createdAt: evenLater,
+  });
+  bBad.set(client.collection("v5_app_config").doc("global"), {
+    vercelApiUrl: "http://insecure.vercel.app/api/v5",
+    lastOpId: opIdBad,
+    updatedAt: evenLater,
+  });
+  await assertFails(bBad.commit());
+
+  // Public cannot write v5_vercel_vault or v5_app_config, but can read
+  await assertFails(
+    client.collection("v5_vercel_vault").doc("secrets").set({
+      sealedVaultBlob: "dGFtcGVyZWRfYmxvYl8xMjM0NTY=",
+      vaultVersion: 3,
+      updatedAt: evenLater,
+    })
+  );
+  await assertSucceeds(client.collection("v5_vercel_vault").doc("secrets").get());
+  await assertSucceeds(client.collection("v5_app_config").doc("global").get());
+});
+
+
 
