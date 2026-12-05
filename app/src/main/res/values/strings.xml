@@ -131,6 +131,10 @@
     <string name="pkg_installing_title">Packages Installing…</string>
     <string name="pkg_installing_retry">Retry Install</string>
     <string name="pkg_ready_badge">Packages Ready</string>
+    <string name="pkg_overlay_badge">ARIYAN ENGINE SETUP</string>
+    <string name="pkg_overlay_title">মডিউল ইন্সটল হচ্ছে অপেক্ষা করুন</string>
+    <string name="pkg_overlay_subtitle">প্রথমবার সব Python মডিউল ও লাইব্রেরি সেটআপ হচ্ছে, কয়েক সেকেন্ড অপেক্ষা করুন…</string>
+    <string name="pkg_overlay_error_title">মডিউল ইন্সটল সম্পূর্ণ হয়নি</string>
     <string name="vip_sync_button">Sync Status</string>
     <string name="vip_unlock_celebration_title">VIP ENGINE UNLOCKED</string>
     <string name="vip_unlock_celebration_sub">Royal Cyber-Angel Power Activated</string>

@@ -508,7 +508,7 @@ class LocalVipVaultStore(context: Context) {
   }
 
   companion object {
-    const val MAX_VIP_HOURS = 8760L
+    const val MAX_VIP_HOURS = 720L
 
     private const val PREFS_NAME = "vip_grant_v5_prefs"
     private const val SLOT_VIP_GRANT = "g_s5.bin"

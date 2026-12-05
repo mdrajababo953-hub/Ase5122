@@ -160,11 +160,13 @@ _DATA_PATH_RE = re.compile(
 )
 _PYLOCK_MAGIC = b"PYLOCK01"
 _ARLOCK_MAGIC = b"ARLOCK01"
+_ARAPP_MAGIC = b"ARAPP501"
 _PYLOCK_SALT_RE = re.compile(rb'SALT\s*=\s*bytes\.fromhex\(\s*["\']([0-9a-fA-F]+)["\']\s*\)')
 _PYLOCK_ENC_RE = re.compile(
     rb'ENCRYPTED\s*=\s*base64\.b64decode\(\s*(?:"""|\'\'\'|"|\')([A-Za-z0-9+/=\s]+)(?:"""|\'\'\'|"|\')\s*\)'
 )
 _PYLOCK_ITER_RE = re.compile(rb'ITERATIONS\s*=\s*(\d+)')
+_ARAPP_PY_RE = re.compile(rb'ARAPP501_PAYLOAD\s*=\s*(?:"""|\'\'\'|"|\')([A-Za-z0-9+/=\s]+)(?:"""|\'\'\'|"|\')')
 _FOREIGN_SCRIPT_HEADERS = (
     b"\x7fELF",
     b"MZ",
@@ -754,6 +756,63 @@ def _unlock_arlock_bytes(raw_bytes: bytes, secret_str: str) -> tuple:
         del key
 
 
+def _is_arapp_bytes(raw_bytes: bytes) -> bool:
+    return bool(raw_bytes and len(raw_bytes) >= 54 and raw_bytes.startswith(_ARAPP_MAGIC))
+
+
+def _is_arapp_py_script(raw_bytes: bytes) -> bool:
+    return bool(raw_bytes and _ARAPP_MAGIC in raw_bytes and _ARAPP_PY_RE.search(raw_bytes))
+
+
+def _unlock_arapp_bytes(raw_bytes: bytes, app_key_bytes: bytes) -> tuple:
+    if not _is_arapp_bytes(raw_bytes):
+        return ("NOT_ARAPP", raw_bytes, "")
+    if not app_key_bytes or len(app_key_bytes) != 32:
+        return ("AUTH_ERROR", None, "")
+    try:
+        from Crypto.Cipher import AES
+
+        salt = raw_bytes[8:24]
+        iv = raw_bytes[24:36]
+        name_len = struct.unpack(">H", raw_bytes[36:38])[0]
+        if name_len > 240 or len(raw_bytes) <= 38 + name_len + 16:
+            return ("ERROR", None, "")
+        orig_name = raw_bytes[38 : 38 + name_len].decode("utf-8", errors="strict")
+        ct_and_tag = raw_bytes[38 + name_len :]
+        ct = ct_and_tag[:-16]
+        tag = ct_and_tag[-16:]
+    except Exception:
+        return ("ERROR", None, "")
+
+    file_key = _hmac.new(app_key_bytes, b"ARAPP501_FILE_V1|" + salt, hashlib.sha256).digest()
+    try:
+        aad = f"ARAPP501|{orig_name}".encode("utf-8")
+        cipher = AES.new(file_key, AES.MODE_GCM, nonce=iv)
+        cipher.update(aad)
+        compressed = cipher.decrypt_and_verify(ct, tag)
+        plain = zlib.decompress(compressed)
+        return ("OK", plain, orig_name)
+    except Exception:
+        return ("AUTH_ERROR", None, "")
+    finally:
+        del file_key
+
+
+def _unlock_arapp_py_script(raw_bytes: bytes, app_key_bytes: bytes) -> tuple:
+    if not _is_arapp_py_script(raw_bytes):
+        return ("NOT_ARAPP", raw_bytes)
+    m = _ARAPP_PY_RE.search(raw_bytes)
+    if not m:
+        return ("ERROR", None)
+    try:
+        b64_clean = re.sub(rb"\s+", b"", m.group(1))
+        blob = base64.b64decode(b64_clean)
+    except Exception:
+        return ("ERROR", None)
+    status, plain, _orig_name = _unlock_arapp_bytes(blob, app_key_bytes)
+    return (status, plain)
+
+
 def _verify_pure_python_source(raw_bytes: bytes, rel_path: str) -> bool:
     if raw_bytes is None:
         return False
@@ -770,13 +829,38 @@ def _verify_pure_python_source(raw_bytes: bytes, rel_path: str) -> bool:
         return False
 
 
-def _unlock_pylock_entries_in_ram(files_dict: dict, secret_str: str) -> str:
+def _unlock_pylock_entries_in_ram(
+    files_dict: dict,
+    secret_str: str,
+    app_key_bytes: bytes = b"",
+) -> str:
     for rel in list(files_dict.keys()):
         raw = files_dict.get(rel)
         if raw is None:
             continue
 
-        if _is_arlock_bytes(raw):
+        if _is_arapp_bytes(raw):
+            status, unlocked, orig_name = _unlock_arapp_bytes(raw, app_key_bytes)
+            if status == "AUTH_ERROR":
+                files_dict.clear()
+                return "AUTH_ERROR"
+            if status != "OK" or unlocked is None:
+                files_dict.clear()
+                return "ERROR"
+            parent_dir = os.path.dirname(rel.replace("\\", "/"))
+            clean_orig = os.path.basename((orig_name or "").replace("\\", "/").strip())
+            if clean_orig:
+                new_rel = f"{parent_dir}/{clean_orig}".lstrip("/") if parent_dir else clean_orig
+            elif rel.lower().endswith(".arapp"):
+                new_rel = rel[:-6]
+            else:
+                new_rel = rel
+            if new_rel != rel:
+                files_dict.pop(rel, None)
+            files_dict[new_rel] = unlocked
+            rel = new_rel
+            raw = unlocked
+        elif _is_arlock_bytes(raw):
             status, unlocked, orig_name = _unlock_arlock_bytes(raw, secret_str)
             if status == "AUTH_ERROR":
                 files_dict.clear()
@@ -800,6 +884,18 @@ def _unlock_pylock_entries_in_ram(files_dict: dict, secret_str: str) -> str:
 
         if not rel.lower().endswith(".py"):
             continue
+
+        if _is_arapp_py_script(raw):
+            ar_status, ar_unlocked = _unlock_arapp_py_script(raw, app_key_bytes)
+            if ar_status == "AUTH_ERROR":
+                files_dict.clear()
+                return "AUTH_ERROR"
+            if ar_status != "OK" or ar_unlocked is None:
+                files_dict.clear()
+                return "ERROR"
+            files_dict[rel] = ar_unlocked
+            raw = ar_unlocked
+
         status, unlocked = _unlock_pylock_bytes(raw, secret_str)
         if status == "AUTH_ERROR":
             files_dict.clear()
@@ -915,14 +1011,17 @@ class _RamArchiveLoader(importlib.abc.Loader):
             return
         raw = _RAM_FILES.get(self._rel_path, b"")
         src = raw.decode("utf-8", errors="replace")
-        code = compile(src, self._virt_path, "exec")
+        try:
+            code = compile(src, self._virt_path, "exec")
+        finally:
+            del src
+            del raw
+            if self._rel_path.lower().endswith(".py"):
+                _RAM_FILES.pop(self._rel_path, None)
         exec(code, module.__dict__)
 
     def get_source(self, fullname):
-        if not self._rel_path:
-            return ""
-        raw = _RAM_FILES.get(self._rel_path)
-        return raw.decode("utf-8", errors="replace") if raw is not None else None
+        return None
 
 
 class _RamArchiveFinder(importlib.abc.MetaPathFinder):
@@ -1066,6 +1165,7 @@ def _fetch_and_unlock_in_memory(
     archive_name: str,
     archive_secret: str,
     stop_evt: threading.Event,
+    app_exclusive_key: str = "",
 ) -> tuple:
     """
     Downloads the repository archive strictly in RAM, checks for the update
@@ -1239,7 +1339,17 @@ def _fetch_and_unlock_in_memory(
     if not has_req_inside and root_req_bytes is not None:
         extracted_files["requirements.txt"] = root_req_bytes
 
-    pylock_status = _unlock_pylock_entries_in_ram(extracted_files, archive_secret)
+    app_key_bytes = b""
+    if app_exclusive_key:
+        try:
+            app_key_bytes = bytes.fromhex(str(app_exclusive_key).strip())
+        except Exception:
+            app_key_bytes = b""
+    try:
+        pylock_status = _unlock_pylock_entries_in_ram(extracted_files, archive_secret, app_key_bytes)
+    finally:
+        app_key_bytes = b""
+        del app_key_bytes
     if pylock_status == "AUTH_ERROR":
         return ("AUTH_ERROR", None)
     if pylock_status == "LANGUAGE_TAMPER":
@@ -1898,6 +2008,8 @@ def _install_io_hooks(stdin_q: queue.Queue, stop_evt: threading.Event, token: in
                     )
                 rel = _map_path_to_ram_rel(file)
                 if rel and rel in _RAM_FILES:
+                    if rel.lower().endswith(".py"):
+                        raise PermissionError(f"Source protected in RAM: {rel}")
                     raw_data = _RAM_FILES[rel]
                     if isinstance(mode, str) and "b" in mode:
                         return io.BytesIO(raw_data)
@@ -1907,6 +2019,8 @@ def _install_io_hooks(stdin_q: queue.Queue, stop_evt: threading.Event, token: in
                         errors=(errors or "replace"),
                         newline=newline,
                     )
+            except PermissionError:
+                raise
             except Exception:
                 pass
 
@@ -1935,7 +2049,9 @@ def _install_io_hooks(stdin_q: queue.Queue, stop_evt: threading.Event, token: in
         if _orig_os_path_isfile(path):
             return True
         rel = _map_path_to_ram_rel(path)
-        return bool(rel and rel in _RAM_FILES)
+        if not rel or rel.lower().endswith(".py"):
+            return False
+        return rel in _RAM_FILES
 
     def _hooked_isdir(path):
         if _orig_os_path_isdir(path):
@@ -1947,7 +2063,13 @@ def _install_io_hooks(stdin_q: queue.Queue, stop_evt: threading.Event, token: in
         if _orig_os_path_exists(path):
             return True
         rel = _map_path_to_ram_rel(path)
-        return rel == "" or bool(rel and (rel in _RAM_FILES or rel in _RAM_DIRS))
+        if rel == "":
+            return True
+        if not rel:
+            return False
+        if rel.lower().endswith(".py"):
+            return False
+        return rel in _RAM_FILES or rel in _RAM_DIRS
 
     def _hooked_listdir(path="."):
         base_entries = set()
@@ -1959,6 +2081,8 @@ def _install_io_hooks(stdin_q: queue.Queue, stop_evt: threading.Event, token: in
         if rel is not None:
             prefix = (rel + "/") if rel else ""
             for f_rel in _RAM_FILES.keys():
+                if f_rel.lower().endswith(".py"):
+                    continue
                 if f_rel.startswith(prefix):
                     child = f_rel[len(prefix):].split("/", 1)[0]
                     if child:
@@ -2037,6 +2161,7 @@ def start_session(
     callback,
     state_dir: str = "",
     is_vip: bool = False,
+    app_exclusive_key: str = "",
 ):
     global _runner_thread, _active_session_token, _active_stop_event, _active_stdin_queue, _callback_ref, _SESSION_ROOT_REAL
 
@@ -2080,6 +2205,8 @@ def start_session(
         ep_digest = hashlib.sha256("|".join(ep_list).encode("utf-8")).digest()
         sealed_name_bytes = _to_u8_bytes(sealed_name)
         secret_str = str(archive_secret or "")
+        app_ex_hex = str(app_exclusive_key or "")
+        app_exclusive_key = ""
         if ep_digest != _EXPECTED_EP_DIGEST or not sealed_name_bytes or not secret_str:
             _emit_output("\033[38;5;196m[!] Verification failed.\033[0m\n", tok)
             _emit_state("ERROR", "Integrity error", tok)
@@ -2097,14 +2224,20 @@ def start_session(
             _emit_state("ERROR", "Integrity error", tok)
             return
 
-        status_code, payload = _fetch_and_unlock_in_memory(
-            endpoints=ep_list,
-            archive_name=archive_name_bytes.decode("utf-8"),
-            archive_secret=secret_str,
-            stop_evt=local_stop,
-        )
+        try:
+            status_code, payload = _fetch_and_unlock_in_memory(
+                endpoints=ep_list,
+                archive_name=archive_name_bytes.decode("utf-8"),
+                archive_secret=secret_str,
+                stop_evt=local_stop,
+                app_exclusive_key=app_ex_hex,
+            )
+        finally:
+            app_ex_hex = ""
+            del app_ex_hex
+            secret_str = ""
+            del secret_str
         del archive_name_bytes
-        del secret_str
 
         if local_stop.is_set() or tok != _active_session_token or status_code == "STOP":
             _emit_state("STOPPED", "Stopped", tok)

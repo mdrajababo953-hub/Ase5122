@@ -119,8 +119,8 @@ service cloud.firestore {
     function isValidVipKey(data) {
       return data.active is bool &&
              (!('deleted' in data) || data.deleted is bool) &&
-             (!('durationDays' in data) || (data.durationDays is int && data.durationDays >= 1 && data.durationDays <= 365)) &&
-             (!('durationHours' in data) || (data.durationHours is int && data.durationHours >= 1 && data.durationHours <= 8760)) &&
+             (!('durationDays' in data) || (data.durationDays is int && data.durationDays >= 1 && data.durationDays <= 30)) &&
+             (!('durationHours' in data) || (data.durationHours is int && data.durationHours >= 1 && data.durationHours <= 720)) &&
              (!('maxUsers' in data) || (data.maxUsers is int && data.maxUsers >= 1 && data.maxUsers <= 10000)) &&
              (!('usedCount' in data) || (data.usedCount is int && data.usedCount >= 0 && data.usedCount <= 10000)) &&
              (!('maxUsers' in data) || !('usedCount' in data) || data.usedCount <= data.maxUsers) &&

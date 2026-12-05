@@ -21,15 +21,15 @@ data class TerminalLine(
 
 object AnsiParser {
   private val CSI_PATTERN = Regex("\u001B\\[([0-9;?]*)([A-Za-z])")
-  private val DEFAULT_FG = Color(0xFFE2E8F0)
+  private val DEFAULT_FG = Color(0xFFF1F5F9)
 
   private val STANDARD_16 = arrayOf(
     Color(0xFF1E293B), // 0 black
-    Color(0xFFEF4444), // 1 red
-    Color(0xFF22C55E), // 2 green
-    Color(0xFFEAB308), // 3 yellow
+    Color(0xFFF43F5E), // 1 red
+    Color(0xFF10B981), // 2 green
+    Color(0xFFF59E0B), // 3 yellow
     Color(0xFF3B82F6), // 4 blue
-    Color(0xFFC084FC), // 5 magenta
+    Color(0xFFA855F7), // 5 magenta
     Color(0xFF06B6D4), // 6 cyan
     Color(0xFFE2E8F0), // 7 white
     Color(0xFF64748B), // 8 bright black

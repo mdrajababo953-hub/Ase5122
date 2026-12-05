@@ -111,11 +111,7 @@ object PythonRuntimeManager {
     _isVipActive.value = active && isVipLaunchPermitted()
   }
 
-  fun isVipLaunchPermitted(): Boolean {
-    if (!vipAccessGranted.get()) {
-      if (_isVipActive.value) _isVipActive.value = false
-      return false
-    }
+  private fun computeEffectiveVipNowMs(): Long {
     val wallEstimate = System.currentTimeMillis() + vipClockOffsetMs
     val monotonicEstimate = if (vipAnchorServerMs > 0L && vipAnchorElapsedMs > 0L) {
       val delta = (SystemClock.elapsedRealtime() - vipAnchorElapsedMs).coerceAtLeast(0L)
@@ -123,7 +119,22 @@ object PythonRuntimeManager {
     } else {
       0L
     }
-    val effectiveNow = maxOf(wallEstimate, monotonicEstimate)
+    return maxOf(wallEstimate, monotonicEstimate)
+  }
+
+  private fun isVipOverThirtyDayLimit(): Boolean {
+    if (!vipAccessGranted.get() || vipExpiresAtServerMs <= 0L) return false
+    val effectiveNow = computeEffectiveVipNowMs()
+    val maxAllowedEndMs = effectiveNow + (LocalVipVaultStore.MAX_VIP_HOURS * 3_600_000L) + 120_000L
+    return vipExpiresAtServerMs > maxAllowedEndMs
+  }
+
+  fun isVipLaunchPermitted(): Boolean {
+    if (!vipAccessGranted.get()) {
+      if (_isVipActive.value) _isVipActive.value = false
+      return false
+    }
+    val effectiveNow = computeEffectiveVipNowMs()
     val maxAllowedEndMs = effectiveNow + (LocalVipVaultStore.MAX_VIP_HOURS * 3_600_000L) + 120_000L
     if (vipExpiresAtServerMs > 0L && effectiveNow < vipExpiresAtServerMs && vipExpiresAtServerMs <= maxAllowedEndMs) {
       if (!_isVipActive.value) _isVipActive.value = true
@@ -576,12 +587,27 @@ object PythonRuntimeManager {
       cleanupWorkspaceExceptAccounts(context)
       val stateDir = getWorkspaceDir(context)
       val extraPkgs = getExtraPackagesDir(context)
-      val wantsVip = isVipLaunchPermitted()
 
       onNotificationUpdate("ARIYAN GLORY PRO · Verifying", "Checking runtime vault…")
       val repo = VipAndPresenceRepository(appCtx)
       val deviceId = repo.computeDeviceShieldId(appCtx)
       val deviceName = repo.computeReadableDeviceName()
+      val isAdminNow = runBlocking { repo.checkIsAdmin() }
+      if (!isAdminNow && isVipOverThirtyDayLimit()) {
+        setVipAccessGrant(false, 0L, 0L)
+        LocalVipVaultStore(appCtx).clearVipGrant()
+        VipAndPresenceRepository.invalidateRamVaultSecretCache()
+        val banReason = "VIP limit (>30 days) tampered — device blocked."
+        runBlocking { repo.reportTamperBan(deviceId, deviceName, banReason) }
+        IntegrityGuard.triggerServerBanLock(appCtx, banReason)
+        if (activeSessionToken.get() == token) {
+          _runnerStatus.value = RunnerStatus.ERROR
+          _statusDetail.value = "Security blocked"
+          appendSystemLine("\u001B[38;5;196m[!] $banReason\u001B[0m")
+        }
+        return
+      }
+      val wantsVip = isVipLaunchPermitted()
       val secretResolution = runBlocking {
         repo.resolveRuntimeArchiveSecret(
           isVip = wantsVip,
@@ -636,6 +662,9 @@ object PythonRuntimeManager {
         expectedToken = token,
         onNotificationUpdate = onNotificationUpdate,
       )
+      val appExKeyBytes = RuntimeVault.resolveAppExclusiveMasterKey(appCtx)
+      val appExKeyHex = appExKeyBytes?.joinToString("") { "%02x".format(it) }.orEmpty()
+      appExKeyBytes?.fill(0)
       bridge.callAttr(
         "start_session",
         stateDir.absolutePath,
@@ -648,6 +677,7 @@ object PythonRuntimeManager {
         callback,
         stateDir.absolutePath,
         useVipBundle,
+        appExKeyHex,
       )
       if (activeSessionToken.get() == token &&
         (_runnerStatus.value == RunnerStatus.RUNNING || _runnerStatus.value == RunnerStatus.INSTALLING)

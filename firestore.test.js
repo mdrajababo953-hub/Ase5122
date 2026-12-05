@@ -1293,6 +1293,73 @@ test("V5 Password-Admin can save Vercel Gateway config, pins, secrets, and Verce
   );
   await assertSucceeds(client.collection("v5_vercel_vault").doc("secrets").get());
   await assertSucceeds(client.collection("v5_app_config").doc("global").get());
+
+  // 30-day / 720-hour maximum VIP key limit enforcement
+  const opId30d = randomHex64();
+  const b30d = client.batch();
+  b30d.set(client.collection("v5_admin_ops").doc(opId30d), {
+    opId: opId30d,
+    sessionId,
+    action: "CREATE_KEY",
+    createdAt: evenLater,
+  });
+  b30d.set(client.collection("v5_vip_keys").doc("KEY-MAX-30D"), {
+    active: true,
+    deleted: false,
+    durationDays: 30,
+    durationHours: 720,
+    maxUsers: 1,
+    usedCount: 0,
+    used: false,
+    lastOpId: opId30d,
+    createdAt: evenLater,
+    updatedAt: evenLater,
+  });
+  await assertSucceeds(b30d.commit());
+
+  const opId31d = randomHex64();
+  const b31d = client.batch();
+  b31d.set(client.collection("v5_admin_ops").doc(opId31d), {
+    opId: opId31d,
+    sessionId,
+    action: "CREATE_KEY",
+    createdAt: evenLater,
+  });
+  b31d.set(client.collection("v5_vip_keys").doc("KEY-OVER-31D"), {
+    active: true,
+    deleted: false,
+    durationDays: 31,
+    durationHours: 720,
+    maxUsers: 1,
+    usedCount: 0,
+    used: false,
+    lastOpId: opId31d,
+    createdAt: evenLater,
+    updatedAt: evenLater,
+  });
+  await assertFails(b31d.commit());
+
+  const opId721h = randomHex64();
+  const b721h = client.batch();
+  b721h.set(client.collection("v5_admin_ops").doc(opId721h), {
+    opId: opId721h,
+    sessionId,
+    action: "CREATE_KEY",
+    createdAt: evenLater,
+  });
+  b721h.set(client.collection("v5_vip_keys").doc("KEY-OVER-721H"), {
+    active: true,
+    deleted: false,
+    durationDays: 30,
+    durationHours: 721,
+    maxUsers: 1,
+    usedCount: 0,
+    used: false,
+    lastOpId: opId721h,
+    createdAt: evenLater,
+    updatedAt: evenLater,
+  });
+  await assertFails(b721h.commit());
 });
 
 

@@ -74,7 +74,7 @@ internal fun AdminFileLockTab(
   onShowNotice: (String) -> Unit,
 ) {
   val context = LocalContext.current
-  var selectedMode by remember { mutableStateOf(PyLockPasswordMode.VIP_VAULT) }
+  var selectedMode by remember { mutableStateOf(PyLockPasswordMode.APP_EXCLUSIVE) }
   var customPass by remember { mutableStateOf("") }
   var showCustomPass by remember { mutableStateOf(false) }
   var keepExactName by remember { mutableStateOf(true) }
@@ -168,7 +168,7 @@ internal fun AdminFileLockTab(
         }
 
         Text(
-          text = "Upload any file (.py, .zip, config, binary up to 10 MB) and lock it with your synced File 1 (Free), File 2 (VIP), or custom password. Python scripts lock into PYLOCK01; all other files lock into ARLOCK01 AES-256-GCM containers that auto-unlock inside the app.",
+          text = "Upload any file (.py, .zip, config, binary up to 10 MB) and lock it with File 1 (Free), File 2 (VIP), Custom Key, or App-Only (No Pass) — which seals directly to libariyan_shield.so so only ARIYAN GLORY PRO RAM can run it (blocked in Termux/external tools).",
           style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -293,46 +293,60 @@ internal fun AdminFileLockTab(
           }
         }
 
-        Row(
+        Column(
           modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
           listOf(
-            Triple(PyLockPasswordMode.FREE_VAULT, "File 1 (Free)", ElectricCyan),
-            Triple(PyLockPasswordMode.VIP_VAULT, "File 2 (VIP)", RoyalGold),
-            Triple(PyLockPasswordMode.CUSTOM, "Custom Key", NeonEmerald),
-          ).forEach { (mode, label, accent) ->
-            val selected = selectedMode == mode
-            Surface(
-              onClick = {
-                selectedMode = mode
-                onClearMessages()
-              },
-              shape = RoundedCornerShape(999.dp),
-              color = if (selected) accent.copy(alpha = 0.24f) else MaterialTheme.colorScheme.surface,
-              border = BorderStroke(
-                1.dp,
-                if (selected) accent else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f),
-              ),
-              modifier = Modifier
-                .weight(1f)
-                .height(42.dp),
+            listOf(
+              Triple(PyLockPasswordMode.APP_EXCLUSIVE, "App-Only (No Pass)", Color(0xFF00E5A3)) to "admin_file_lock_mode_app_only",
+              Triple(PyLockPasswordMode.VIP_VAULT, "File 2 (VIP)", RoyalGold) to "admin_file_lock_mode_vip",
+            ),
+            listOf(
+              Triple(PyLockPasswordMode.FREE_VAULT, "File 1 (Free)", ElectricCyan) to "admin_file_lock_mode_free",
+              Triple(PyLockPasswordMode.CUSTOM, "Custom Key", NeonEmerald) to "admin_file_lock_mode_custom",
+            ),
+          ).forEach { rowItems ->
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-              Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.Center,
-                modifier = Modifier.padding(horizontal = 6.dp),
-              ) {
-                Text(
-                  text = label,
-                  style = MaterialTheme.typography.labelSmall.copy(
-                    fontSize = 10.5.sp,
-                    fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.SemiBold,
+              rowItems.forEach { (item, tag) ->
+                val (mode, label, accent) = item
+                val selected = selectedMode == mode
+                Surface(
+                  onClick = {
+                    selectedMode = mode
+                    onClearMessages()
+                  },
+                  shape = RoundedCornerShape(999.dp),
+                  color = if (selected) accent.copy(alpha = 0.24f) else MaterialTheme.colorScheme.surface,
+                  border = BorderStroke(
+                    1.dp,
+                    if (selected) accent else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f),
                   ),
-                  color = if (selected) accent else MaterialTheme.colorScheme.onSurfaceVariant,
-                  maxLines = 1,
-                  overflow = TextOverflow.Ellipsis,
-                )
+                  modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+                    .testTag(tag),
+                ) {
+                  Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                    modifier = Modifier.padding(horizontal = 8.dp),
+                  ) {
+                    Text(
+                      text = label,
+                      style = MaterialTheme.typography.labelSmall.copy(
+                        fontSize = 11.sp,
+                        fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.SemiBold,
+                      ),
+                      color = if (selected) accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis,
+                    )
+                  }
+                }
               }
             }
           }
@@ -364,6 +378,34 @@ internal fun AdminFileLockTab(
               .fillMaxWidth()
               .testTag("admin_file_lock_custom_pass_input"),
           )
+        } else if (selectedMode == PyLockPasswordMode.APP_EXCLUSIVE) {
+          Surface(
+            color = Color(0xFF00E5A3).copy(alpha = 0.11f),
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(1.dp, Color(0xFF00E5A3).copy(alpha = 0.55f)),
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 11.dp, vertical = 9.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              Icon(
+                imageVector = Icons.Default.Lock,
+                contentDescription = null,
+                tint = Color(0xFF00E5A3),
+                modifier = Modifier.size(18.dp),
+              )
+              Text(
+                text = "App-Only Shield (ARAPP501): কোনো পাসওয়ার্ড লাগবে না! ফাইলের কী libariyan_shield.so-এর ভেতর লুকানো থাকবে — শুধু এই অ্যাপের RAM-এ রান হবে, Termux বা বাইরের কোনো টুলে ব্লক দেখাবে।",
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp, lineHeight = 14.sp),
+                color = Color(0xFFA7F3D0),
+                modifier = Modifier.weight(1f),
+              )
+            }
+          }
         } else {
           val activeVaultPass = if (selectedMode == PyLockPasswordMode.FREE_VAULT) {
             vaultSecretsStatus.freePassword
@@ -450,7 +492,11 @@ internal fun AdminFileLockTab(
             ) {
               Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
                 Text(
-                  text = if (pyLockState.isPythonFile) "Prefix protected_" else "Add .arlock",
+                  text = when {
+                    pyLockState.isPythonFile -> "Prefix protected_"
+                    selectedMode == PyLockPasswordMode.APP_EXCLUSIVE -> "Add .arapp"
+                    else -> "Add .arlock"
+                  },
                   style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
                   color = if (!keepExactName) RoyalGold else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -535,7 +581,16 @@ internal fun AdminFileLockTab(
               Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(16.dp))
               Spacer(modifier = Modifier.width(6.dp))
               Text(
-                text = if (pyLockState.isPythonFile) "Lock Script (PYLOCK01)" else "Lock File (ARLOCK01 · AES-GCM)",
+                text = when {
+                  selectedMode == PyLockPasswordMode.APP_EXCLUSIVE && pyLockState.isPythonFile ->
+                    "Lock Script (App-Only · No Pass)"
+                  selectedMode == PyLockPasswordMode.APP_EXCLUSIVE ->
+                    "Lock File (ARAPP501 · App-Only)"
+                  pyLockState.isPythonFile ->
+                    "Lock Script (PYLOCK01)"
+                  else ->
+                    "Lock File (ARLOCK01 · AES-GCM)"
+                },
                 style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
               )
             }

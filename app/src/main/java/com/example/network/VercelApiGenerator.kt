@@ -430,7 +430,7 @@ object VercelApiGenerator {
       |    '<button id="btnRefresh">Refresh Live Status</button><pre id="outStatus">Loading...</pre></div>' +
       |    '<div id="tKeys" class="card tabPane hide"><h2>Create / Manage VIP Key (Server Write)</h2>' +
       |    '<p class="muted">' + (saConfigured ? 'Service Account active: changes sync straight to Firestore v5_vip_keys.' : 'Read-only mode: add FIREBASE_SERVICE_ACCOUNT_JSON in Vercel Env Vars to write directly from browser (Android App writes work without it).') + '</p>' +
-      |    '<div class="grid2"><input id="kId" placeholder="Custom Key (optional e.g. ARIYAN-VIP-77)"/><input id="kDays" type="number" value="7" placeholder="Duration Days (1-365)"/></div>' +
+      |    '<div class="grid2"><input id="kId" placeholder="Custom Key (optional e.g. ARIYAN-VIP-77)"/><input id="kDays" type="number" min="1" max="30" value="7" placeholder="Duration Days (1-30)"/></div>' +
       |    '<div class="grid2"><input id="kMax" type="number" value="1" placeholder="Max Devices (1-1000)"/><input id="kNote" placeholder="Note (optional)"/></div>' +
       |    '<button id="btnCreateKey">Create VIP Key</button><pre id="outKeys" class="hide"></pre></div>' +
       |    '<div id="tDevices" class="card tabPane hide"><h2>Block / Unblock Device Shield</h2>' +
@@ -595,7 +595,7 @@ object VercelApiGenerator {
       |    const data = (body.data && typeof body.data === 'object') ? body.data : {};
       |    try {
       |      if (action === 'create-vip-key') {
-      |        const days = Math.min(Math.max(Number(data.durationDays || 7), 1), 365);
+      |        const days = Math.min(Math.max(Number(data.durationDays || 7), 1), 30);
       |        const maxUsers = Math.min(Math.max(Number(data.maxUsers || 1), 1), 1000);
       |        const rawKey = String(data.keyId || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
       |        const keyId = rawKey || ('ARIYAN-' + crypto.randomBytes(4).toString('hex').toUpperCase());
@@ -795,10 +795,19 @@ object VercelApiGenerator {
       |      if (!redemptionDoc && !legacySingleMatch) {
       |        return res.status(403).json({ ok: false, code: 'VIP_NOT_BOUND', error: 'VIP key not redeemed for this device' });
       |      }
+      |      const rawDays = Number(vipDoc.durationDays || 0);
       |      const rawHours = Number(vipDoc.durationHours || 0);
+      |      if (rawHours > 720 || rawDays > 30) {
+      |        return res.status(403).json({
+      |          ok: false,
+      |          blocked: true,
+      |          code: 'VIP_LIMIT_EXCEEDED',
+      |          error: 'VIP license exceeds 30-day (720h) limit; device blocked.',
+      |        });
+      |      }
       |      const durationHours = rawHours > 0
-      |        ? Math.min(Math.max(rawHours, 1), 8760)
-      |        : Math.min(Math.max(Number(vipDoc.durationDays || 1), 1), 365) * 24;
+      |        ? Math.min(Math.max(rawHours, 1), 720)
+      |        : Math.min(Math.max(rawDays || 1, 1), 30) * 24;
       |      const redeemedMs = Number((redemptionDoc && redemptionDoc.redeemedAt) || vipDoc.redeemedAt || 0);
       |      if (redeemedMs > 0 && redeemedMs + durationHours * 3600_000 <= Date.now()) {
       |        return res.status(403).json({ ok: false, code: 'VIP_EXPIRED', error: 'VIP license expired' });

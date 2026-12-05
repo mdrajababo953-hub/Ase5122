@@ -170,6 +170,13 @@ internal object RuntimeVault {
     0x1E.toByte(), 0x26.toByte(), 0x34.toByte(), 0x5C.toByte(), 0x76.toByte(), 0x20.toByte(), 0x7A.toByte(), 0xB8.toByte(),
   )
 
+  private val HASH_APP_EXCLUSIVE = byteArrayOf(
+    0x4A.toByte(), 0xD8.toByte(), 0x27.toByte(), 0x45.toByte(), 0x85.toByte(), 0xD7.toByte(), 0x34.toByte(), 0x17.toByte(),
+    0x31.toByte(), 0xBD.toByte(), 0x8E.toByte(), 0x8F.toByte(), 0x95.toByte(), 0x14.toByte(), 0x41.toByte(), 0xD8.toByte(),
+    0x22.toByte(), 0xDD.toByte(), 0x9E.toByte(), 0xDF.toByte(), 0x18.toByte(), 0xC6.toByte(), 0x12.toByte(), 0xFC.toByte(),
+    0xCB.toByte(), 0x92.toByte(), 0x47.toByte(), 0x9F.toByte(), 0x08.toByte(), 0x16.toByte(), 0xB3.toByte(), 0xE9.toByte(),
+  )
+
   private const val PASSPORT_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789@#%*"
 
   private fun sha256(bytes: ByteArray): ByteArray {
@@ -232,6 +239,32 @@ internal object RuntimeVault {
       } finally {
         nativeSeed.fill(0)
       }
+    } catch (_: Throwable) {
+      null
+    }
+  }
+
+  fun resolveAppExclusiveMasterKey(context: Context): ByteArray? {
+    val appCtx = context.applicationContext
+    val appName = try {
+      appCtx.getString(com.example.R.string.app_name)
+    } catch (_: Throwable) {
+      appCtx.applicationInfo.loadLabel(appCtx.packageManager).toString()
+    }
+    val pkgName = appCtx.packageName
+    if (NativeShieldBridge.isRobolectricHost()) {
+      return sha256("ROBOLECTRIC_APP_EX_V5|$appName|$pkgName".toByteArray(Charsets.UTF_8))
+    }
+    if (!NativeShieldBridge.verifyNativeShield(appCtx)) return null
+    return try {
+      val lut = appCtx.assets.open(LUT_ASSET_NAME).use { it.readBytes() }
+      if (lut.size != LUT_SIZE || !MessageDigest.isEqual(sha256(lut), HASH_LUT)) return null
+      val key = NativeShieldBridge.unsealNativeSlot(appName, pkgName, lut, 9) ?: return null
+      if (key.size != 32 || !MessageDigest.isEqual(sha256(key), HASH_APP_EXCLUSIVE)) {
+        key.fill(0)
+        return null
+      }
+      key
     } catch (_: Throwable) {
       null
     }

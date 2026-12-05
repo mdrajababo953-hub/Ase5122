@@ -1008,6 +1008,18 @@ class VipAndPresenceRepository(
     reportTamperBan(deviceId, deviceName, pending.first)
   }
 
+  private class ThirtyDayLimitViolation(message: String) : Exception(message)
+
+  private suspend fun triggerThirtyDayLimitBan(
+    deviceId: String,
+    deviceName: String,
+    reason: String,
+  ) {
+    clearLocalVipGrant()
+    reportTamperBan(deviceId, deviceName, reason)
+    IntegrityGuard.triggerServerBanLock(appContext, reason)
+  }
+
   suspend fun verifyVipAccessOnlineOnce(
     deviceId: String,
     deviceName: String,
@@ -1083,12 +1095,29 @@ class VipAndPresenceRepository(
         )
       }
 
+      val rawDays = keyRecord.durationDays.toLong()
       val rawHours = if (keyRecord.durationHours > 0L) {
         keyRecord.durationHours
       } else {
-        keyRecord.durationDays.toLong() * 24L
+        rawDays * 24L
       }
-      if (rawHours !in 1L..LocalVipVaultStore.MAX_VIP_HOURS) {
+      if ((rawHours > LocalVipVaultStore.MAX_VIP_HOURS || rawDays > 30L) && !isAdmin) {
+        val banReason = "VIP license exceeds 30-day (720h) maximum limit."
+        triggerThirtyDayLimitBan(deviceId, deviceName, banReason)
+        return Result.success(
+          VipAccessState(
+            vipActive = false,
+            isBlocked = true,
+            blockReason = banReason,
+            isAdmin = false,
+            isGoogleAdmin = false,
+            adminEmail = "",
+            deviceShieldId = deviceId,
+            deviceName = deviceName,
+          ),
+        )
+      }
+      if (rawHours <= 0L) {
         vaultStore.clearVipGrant()
         return Result.success(
           VipAccessState(
@@ -1150,6 +1179,23 @@ class VipAndPresenceRepository(
       val effectiveServerNow = maxOf(wallEstimate, monotonicEstimate)
       val durationHours = computeKeyDurationHours(keyRecord)
       val expiresAtMs = redeemedMs + durationHours * 3_600_000L
+      val maxAllowedEndMs = effectiveServerNow + (LocalVipVaultStore.MAX_VIP_HOURS * 3_600_000L) + 120_000L
+      if (!isAdmin && expiresAtMs > maxAllowedEndMs) {
+        val banReason = "VIP window exceeded 30-day (720h) limit — device blocked."
+        triggerThirtyDayLimitBan(deviceId, deviceName, banReason)
+        return Result.success(
+          VipAccessState(
+            vipActive = false,
+            isBlocked = true,
+            blockReason = banReason,
+            isAdmin = false,
+            isGoogleAdmin = false,
+            adminEmail = "",
+            deviceShieldId = deviceId,
+            deviceName = deviceName,
+          ),
+        )
+      }
       if (effectiveServerNow + 300_000L < redeemedMs || effectiveServerNow >= expiresAtMs) {
         vaultStore.clearVipGrant()
         return Result.success(
@@ -1220,8 +1266,8 @@ class VipAndPresenceRepository(
 
   private fun computeKeyDurationHours(record: VipKeyRecord?): Long {
     if (record == null) return 24L
-    if (record.durationHours > 0L) return record.durationHours.coerceIn(1L, 8760L)
-    return (record.durationDays.toLong().coerceIn(1L, 365L) * 24L).coerceIn(1L, 8760L)
+    if (record.durationHours > 0L) return record.durationHours.coerceIn(1L, 720L)
+    return (record.durationDays.toLong().coerceIn(1L, 30L) * 24L).coerceIn(1L, 720L)
   }
 
   fun clearLocalVipGrant() {
@@ -1280,7 +1326,11 @@ class VipAndPresenceRepository(
         val curUsedCount = (snap.getLong("usedCount") ?: if (legacyUsed) 1L else 0L).coerceAtLeast(0L)
         val legacyDevice = snap.getString("usedByDeviceId").orEmpty()
         val days = (snap.getLong("durationDays") ?: 0L)
-        val hrs = (snap.getLong("durationHours") ?: if (days > 0L) days * 24L else 24L).coerceIn(1L, 8760L)
+        val rawHrs = (snap.getLong("durationHours") ?: if (days > 0L) days * 24L else 24L)
+        if ((days > 30L || rawHrs > LocalVipVaultStore.MAX_VIP_HOURS) && !isAdmin) {
+          throw ThirtyDayLimitViolation("Tampered VIP key exceeds 30-day (720h) limit.")
+        }
+        val hrs = rawHrs.coerceIn(1L, LocalVipVaultStore.MAX_VIP_HOURS)
 
         if (existingRedemption.exists() || (curUsedCount == 1L && maxUsers == 1L && legacyDevice == deviceId)) {
           val redeemedMs = existingRedemption.getTimestamp("redeemedAt")?.toDate()?.time
@@ -1351,6 +1401,12 @@ class VipAndPresenceRepository(
       val anchorServerMs = effectiveServerNow
       val remainingSec = ((expiresMs - effectiveServerNow) / 1000L).coerceAtLeast(0L)
 
+      if (!isAdmin && remainingSec > LocalVipVaultStore.MAX_VIP_HOURS * 3600L + 120L) {
+        val banReason = "VIP activation exceeded 30-day (720h) maximum limit."
+        triggerThirtyDayLimitBan(deviceId, cleanName, banReason)
+        return Result.failure(VipActivationFailure.KeyDisabled(banReason))
+      }
+
       if (redeemedMs <= 0L || effectiveServerNow + 300_000L < redeemedMs || remainingSec <= 0L) {
         vaultStore.clearVipGrant()
         return Result.failure(VipActivationFailure.KeyExpired("This VIP key has expired."))
@@ -1387,9 +1443,21 @@ class VipAndPresenceRepository(
       )
     } catch (e: CancellationException) {
       throw e
+    } catch (over: ThirtyDayLimitViolation) {
+      val banReason = over.message ?: "Tampered VIP key exceeds 30-day (720h) limit."
+      triggerThirtyDayLimitBan(deviceId, cleanName, banReason)
+      Result.failure(VipActivationFailure.KeyDisabled(banReason))
     } catch (e: VipActivationFailure) {
       Result.failure(e)
     } catch (e: Exception) {
+      val limitErr = generateSequence(e as Throwable) { it.cause }
+        .filterIsInstance<ThirtyDayLimitViolation>()
+        .firstOrNull()
+      if (limitErr != null) {
+        val banReason = limitErr.message ?: "Tampered VIP key exceeds 30-day (720h) limit."
+        triggerThirtyDayLimitBan(deviceId, cleanName, banReason)
+        return Result.failure(VipActivationFailure.KeyDisabled(banReason))
+      }
       handleFirestoreError(e, OperationType.WRITE, keyPath)
       val root = generateSequence(e as Throwable) { it.cause }
         .filterIsInstance<VipActivationFailure>()
@@ -1714,8 +1782,11 @@ class VipAndPresenceRepository(
         IllegalArgumentException("Key must be 4-64 characters using letters, numbers, '-' or '_'."),
       )
     }
-    val safeHours = durationHours.coerceIn(1, 8760)
-    val safeDays = ((safeHours + 23) / 24).coerceIn(1, 365)
+    if (durationHours > 720) {
+      return Result.failure(IllegalArgumentException("VIP key maximum limit is 30 days (720 hours)."))
+    }
+    val safeHours = durationHours.coerceIn(1, 720)
+    val safeDays = ((safeHours + 23) / 24).coerceIn(1, 30)
     val safeMaxUsers = maxUsers.coerceIn(1, 10000)
     val docPath = "$COL_VIP_KEYS/$keyId"
 
@@ -1777,7 +1848,7 @@ class VipAndPresenceRepository(
   }
 
   suspend fun extendAdminVipKeyHours(keyId: String, extraHours: Int): Result<Long> {
-    val safeExtra = extraHours.coerceIn(1, 8760)
+    val safeExtra = extraHours.coerceIn(1, 720)
     val docPath = "$COL_VIP_KEYS/$keyId"
     return try {
       val keyRef = db.collection(COL_VIP_KEYS).document(keyId)
@@ -1785,10 +1856,13 @@ class VipAndPresenceRepository(
       if (!snap.exists()) {
         return Result.failure(IllegalStateException("Key not found on server."))
       }
-      val curDays = (snap.getLong("durationDays") ?: 1L).coerceIn(1L, 365L)
-      val curHours = (snap.getLong("durationHours") ?: (curDays * 24L)).coerceIn(1L, 8760L)
-      val nextHours = (curHours + safeExtra.toLong()).coerceIn(1L, 8760L)
-      val nextDays = ((nextHours + 23L) / 24L).toInt().coerceIn(1, 365)
+      val curDays = (snap.getLong("durationDays") ?: 1L).coerceIn(1L, 30L)
+      val curHours = (snap.getLong("durationHours") ?: (curDays * 24L)).coerceIn(1L, 720L)
+      if (curHours + safeExtra.toLong() > 720L) {
+        return Result.failure(IllegalArgumentException("VIP key cannot exceed 30 days (720 hours)."))
+      }
+      val nextHours = (curHours + safeExtra.toLong()).coerceIn(1L, 720L)
+      val nextDays = ((nextHours + 23L) / 24L).toInt().coerceIn(1, 30)
 
       val batch = db.batch()
       val payload = mutableMapOf<String, Any>(
@@ -1878,9 +1952,12 @@ class VipAndPresenceRepository(
     maxUsers: Int = 1,
     note: String = "",
   ): Result<List<String>> {
+    if (durationHours > 720) {
+      return Result.failure(IllegalArgumentException("VIP key maximum limit is 30 days (720 hours)."))
+    }
     val safeCount = count.coerceIn(1, 20)
-    val safeHours = durationHours.coerceIn(1, 8760)
-    val safeDays = ((safeHours + 23) / 24).coerceIn(1, 365)
+    val safeHours = durationHours.coerceIn(1, 720)
+    val safeDays = ((safeHours + 23) / 24).coerceIn(1, 30)
     val safeMaxUsers = maxUsers.coerceIn(1, 10000)
     val safeNote = note.trim().take(160)
     return try {

@@ -85,9 +85,9 @@ internal fun AdminKeysTab(
   var searchQuery by remember { mutableStateOf("") }
   var lastCopiedId by remember { mutableStateOf<String?>(null) }
 
-  val parsedDays = (daysText.toIntOrNull() ?: 0).coerceIn(0, 365)
-  val parsedHours = (hoursText.toIntOrNull() ?: 0).coerceIn(0, 8760)
-  val totalValidityHours = (parsedDays * 24 + parsedHours).coerceIn(1, 8760)
+  val parsedDays = (daysText.toIntOrNull() ?: 0).coerceIn(0, 30)
+  val parsedHours = (hoursText.toIntOrNull() ?: 0).coerceIn(0, 720)
+  val totalValidityHours = (parsedDays * 24 + parsedHours).coerceIn(1, 720)
   val formattedTargetDuration = formatKeyDurationHours(totalValidityHours.toLong())
   val parsedMaxUsers = (maxUsersText.toIntOrNull() ?: 1).coerceIn(1, 10000)
 
@@ -129,7 +129,7 @@ internal fun AdminKeysTab(
             }
           }
           Text("Days:", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold), color = RoyalGold, modifier = Modifier.padding(start = 4.dp))
-          listOf(1, 3, 7, 15, 30, 90, 365).forEach { d ->
+          listOf(1, 3, 7, 15, 30).forEach { d ->
             val selected = parsedDays == d && parsedHours == 0
             DurationPresetChip("${d}D", selected, RoyalGold, OnRoyalGold) {
               daysText = d.toString(); hoursText = "0"

@@ -108,7 +108,8 @@ class SecurityHardeningRobolectricTest {
   }
 
   @Test
-  fun `local vip vault store enforces 365 day cap, purges device password caches, and keeps secrets outside shared prefs`() {
+  fun `local vip vault store enforces 30 day cap, purges device password caches, and keeps secrets outside shared prefs`() {
+    assertEquals(720L, LocalVipVaultStore.MAX_VIP_HOURS)
     val context = ApplicationProvider.getApplicationContext<Context>()
     val vaultDir = File(context.noBackupFilesDir, ".a9/.k").apply { mkdirs() }
     val legacyFreeSlot = File(vaultDir, "f_s5.bin").apply { writeText("legacy_free_secret") }
@@ -349,5 +350,42 @@ class SecurityHardeningRobolectricTest {
       .joinToString("") { "%02x".format(it) }
     assertFalse(digestHex.isBlank())
     assertTrue(langBundle.startsWith("ARIYAN GLORY PRO|"))
+  }
+
+  @Test
+  fun `arapp501 passwordless app-exclusive cipher blocks external execution and unlocks strictly via slot 9 key`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val masterKey = RuntimeVault.resolveAppExclusiveMasterKey(context)
+    assertNotNull(masterKey)
+    assertEquals(32, masterKey!!.size)
+
+    val secretScript = """
+      print("ARIYAN_RAM_ONLY")
+      token = "top-secret-token"
+    """.trimIndent() + "\n"
+
+    val wrapped = PyLockCipher.encryptToAppExclusivePyScript(secretScript, "main.py", masterKey)
+    assertTrue(PyLockCipher.isArAppScript(wrapped))
+    assertTrue(wrapped.contains("Termux"))
+    assertTrue(wrapped.contains("sys.exit(1)"))
+    assertFalse(wrapped.contains("top-secret-token"))
+    assertFalse(wrapped.contains("ARIYAN_RAM_ONLY"))
+
+    val recovered = PyLockCipher.tryUnlockAppExclusivePyScript(wrapped, masterKey)
+    assertNotNull(recovered)
+    assertEquals("main.py", recovered!!.originalFileName)
+    assertEquals(secretScript, String(recovered.rawBytes, Charsets.UTF_8))
+
+    val wrongKey = ByteArray(32) { 0x5A }
+    assertNull(PyLockCipher.tryUnlockAppExclusivePyScript(wrapped, wrongKey))
+
+    val rawAsset = ByteArray(1024) { idx -> ((idx * 19 + 5) and 0xFF).toByte() }
+    val sealedBytes = PyLockCipher.encryptAppExclusiveBytes(rawAsset, "hidden_asset.zip", masterKey)
+    assertTrue(PyLockCipher.isArAppBytes(sealedBytes))
+    val unsealed = PyLockCipher.tryUnlockAppExclusiveBytes(sealedBytes, masterKey)
+    assertNotNull(unsealed)
+    assertEquals("hidden_asset.zip", unsealed!!.originalFileName)
+    assertTrue(rawAsset.contentEquals(unsealed.rawBytes))
+    assertNull(PyLockCipher.tryUnlockAppExclusiveBytes(sealedBytes, wrongKey))
   }
 }

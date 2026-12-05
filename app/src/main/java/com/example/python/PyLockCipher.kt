@@ -19,15 +19,18 @@ data class ArLockDecrypted(
 )
 
 /**
- * Dual cipher engine:
+ * Triple cipher engine:
  * 1. `PYLOCK01`: self-extracting PBKDF2-HMAC-SHA256 + zlib + HMAC-SHA256 counter-mode cipher for `.py` scripts.
  * 2. `ARLOCK01`: authenticated AES-256-GCM + zlib + 200k PBKDF2-HMAC-SHA256 universal container for any file type.
+ * 3. `ARAPP501`: passwordless app-exclusive AES-256-GCM + native `.so` slot-9 bound container & Termux-blocking `.py` stub.
  */
 object PyLockCipher {
   const val MAGIC_TEXT = "PYLOCK01"
   const val ARLOCK_MAGIC_TEXT = "ARLOCK01"
+  const val ARAPP_MAGIC_TEXT = "ARAPP501"
   private val MAGIC_BYTES = MAGIC_TEXT.toByteArray(Charsets.US_ASCII)
   private val ARLOCK_MAGIC_BYTES = ARLOCK_MAGIC_TEXT.toByteArray(Charsets.US_ASCII)
+  private val ARAPP_MAGIC_BYTES = ARAPP_MAGIC_TEXT.toByteArray(Charsets.US_ASCII)
   const val PBKDF2_ITERATIONS = 200_000
   const val SALT_SIZE = 16
   private const val GCM_IV_LEN = 12
@@ -36,6 +39,7 @@ object PyLockCipher {
   private val SALT_REGEX = Regex("""SALT\s*=\s*bytes\.fromhex\(\s*["']([0-9a-fA-F]+)["']\s*\)""")
   private val ENC_REGEX = Regex("""ENCRYPTED\s*=\s*base64\.b64decode\(\s*(?:\"\"\"|'''|\"|')([A-Za-z0-9+/=\s]+)(?:\"\"\"|'''|\"|')\s*\)""")
   private val ITER_REGEX = Regex("""ITERATIONS\s*=\s*(\d+)""")
+  private val ARAPP_PAYLOAD_REGEX = Regex("""ARAPP501_PAYLOAD\s*=\s*(?:\"\"\"|'''|\"|')([A-Za-z0-9+/=\s]+)(?:\"\"\"|'''|\"|')""")
 
   private val random = SecureRandom()
 
@@ -339,5 +343,151 @@ object PyLockCipher {
     } catch (_: Throwable) {
       null
     }
+  }
+
+  private fun deriveArAppFileKey(masterKey32: ByteArray, salt: ByteArray): ByteArray {
+    require(masterKey32.size == 32) { "Invalid app-exclusive master key length." }
+    require(salt.size == SALT_SIZE) { "Invalid salt length." }
+    val mac = Mac.getInstance("HmacSHA256")
+    mac.init(SecretKeySpec(masterKey32, "HmacSHA256"))
+    mac.update("ARAPP501_FILE_V1|".toByteArray(Charsets.US_ASCII))
+    return mac.doFinal(salt)
+  }
+
+  fun isArAppBytes(rawBytes: ByteArray): Boolean {
+    if (rawBytes.size < ARAPP_MAGIC_BYTES.size + SALT_SIZE + GCM_IV_LEN + 2 + 16) return false
+    for (i in ARAPP_MAGIC_BYTES.indices) {
+      if (rawBytes[i] != ARAPP_MAGIC_BYTES[i]) return false
+    }
+    return true
+  }
+
+  fun isArAppScript(text: String): Boolean {
+    return text.contains(ARAPP_MAGIC_TEXT) && ARAPP_PAYLOAD_REGEX.containsMatchIn(text)
+  }
+
+  fun encryptAppExclusiveBytes(
+    rawBytes: ByteArray,
+    originalFileName: String,
+    masterKey32: ByteArray,
+  ): ByteArray {
+    require(rawBytes.isNotEmpty()) { "Selected file cannot be empty." }
+    require(masterKey32.size == 32) { "App-exclusive native shield key unavailable." }
+
+    val cleanName = originalFileName.trim().take(120).ifBlank { "locked_file.bin" }
+    val nameBytes = cleanName.toByteArray(Charsets.UTF_8)
+    require(nameBytes.size <= 240) { "File name is too long." }
+
+    val compressed = compressZlibLevel9(rawBytes)
+    val salt = ByteArray(SALT_SIZE)
+    val iv = ByteArray(GCM_IV_LEN)
+    random.nextBytes(salt)
+    random.nextBytes(iv)
+
+    val fileKey = deriveArAppFileKey(masterKey32, salt)
+    return try {
+      val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+      cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(fileKey, "AES"), GCMParameterSpec(GCM_TAG_BITS, iv))
+      cipher.updateAAD("$ARAPP_MAGIC_TEXT|$cleanName".toByteArray(Charsets.UTF_8))
+      val ciphertext = cipher.doFinal(compressed)
+
+      val headerSize = ARAPP_MAGIC_BYTES.size + SALT_SIZE + GCM_IV_LEN + 2 + nameBytes.size
+      val out = ByteBuffer.allocate(headerSize + ciphertext.size)
+      out.put(ARAPP_MAGIC_BYTES)
+      out.put(salt)
+      out.put(iv)
+      out.putShort(nameBytes.size.toShort())
+      out.put(nameBytes)
+      out.put(ciphertext)
+      out.array()
+    } finally {
+      fileKey.fill(0)
+    }
+  }
+
+  fun tryUnlockAppExclusiveBytes(
+    lockedBytes: ByteArray,
+    masterKey32: ByteArray,
+  ): ArLockDecrypted? {
+    if (!isArAppBytes(lockedBytes) || masterKey32.size != 32) return null
+    return try {
+      val buf = ByteBuffer.wrap(lockedBytes)
+      val magic = ByteArray(ARAPP_MAGIC_BYTES.size)
+      buf.get(magic)
+      if (!magic.contentEquals(ARAPP_MAGIC_BYTES)) return null
+
+      val salt = ByteArray(SALT_SIZE)
+      buf.get(salt)
+
+      val iv = ByteArray(GCM_IV_LEN)
+      buf.get(iv)
+
+      val nameLen = buf.short.toInt() and 0xFFFF
+      if (nameLen > 240 || buf.remaining() <= nameLen + 16) return null
+      val nameBytes = ByteArray(nameLen)
+      buf.get(nameBytes)
+      val origName = String(nameBytes, Charsets.UTF_8)
+
+      val ciphertext = ByteArray(buf.remaining())
+      buf.get(ciphertext)
+
+      val fileKey = deriveArAppFileKey(masterKey32, salt)
+      try {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(fileKey, "AES"), GCMParameterSpec(GCM_TAG_BITS, iv))
+        cipher.updateAAD("$ARAPP_MAGIC_TEXT|$origName".toByteArray(Charsets.UTF_8))
+        val compressed = cipher.doFinal(ciphertext)
+        val raw = decompressZlib(compressed)
+        ArLockDecrypted(
+          originalFileName = origName.ifBlank { "unlocked_file.bin" },
+          rawBytes = raw,
+        )
+      } finally {
+        fileKey.fill(0)
+      }
+    } catch (_: Throwable) {
+      null
+    }
+  }
+
+  fun encryptToAppExclusivePyScript(
+    sourceText: String,
+    originalFileName: String,
+    masterKey32: ByteArray,
+  ): String {
+    require(sourceText.isNotEmpty()) { "Python script cannot be empty." }
+    require(masterKey32.size == 32) { "App-exclusive native shield key unavailable." }
+    val cleanName = originalFileName.trim().take(120).ifBlank { "main.py" }
+    val sealedContainer = encryptAppExclusiveBytes(
+      rawBytes = sourceText.toByteArray(Charsets.UTF_8),
+      originalFileName = cleanName,
+      masterKey32 = masterKey32,
+    )
+    val b64 = Base64.getEncoder().encodeToString(sealedContainer)
+    return buildString(b64.length + 420) {
+      append("# -*- coding: utf-8 -*-\n")
+      append("# ARIYAN GLORY PRO — App-Exclusive Protected Python Script (ARAPP501)\n")
+      append("# Runs strictly inside ARIYAN GLORY PRO RAM. External/Termux execution blocked.\n")
+      append("import sys\n\n")
+      append("ARAPP501_PAYLOAD = \"\"\"").append(b64).append("\"\"\"\n\n")
+      append("if __name__ == \"__main__\":\n")
+      append("    sys.stderr.write(\"[!] Access Denied: Runs strictly inside ARIYAN GLORY PRO RAM. External/Termux execution blocked.\\n\")\n")
+      append("    sys.exit(1)\n")
+    }
+  }
+
+  fun tryUnlockAppExclusivePyScript(
+    scriptText: String,
+    masterKey32: ByteArray,
+  ): ArLockDecrypted? {
+    if (!isArAppScript(scriptText) || masterKey32.size != 32) return null
+    val match = ARAPP_PAYLOAD_REGEX.find(scriptText) ?: return null
+    val cleanB64 = match.groupValues[1].replace(Regex("\\s+"), "")
+    val blob = try {
+      Base64.getDecoder().decode(cleanB64)
+    } catch (_: IllegalArgumentException) {
+      return null
+    }
+    return tryUnlockAppExclusiveBytes(blob, masterKey32)
   }
 }

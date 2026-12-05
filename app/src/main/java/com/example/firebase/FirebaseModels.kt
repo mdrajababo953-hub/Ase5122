@@ -29,7 +29,7 @@ data class VipKeyRecord(
   @ServerTimestamp val updatedAt: Timestamp? = null,
 ) {
   val effectiveHours: Long
-    get() = if (durationHours > 0L) durationHours.coerceIn(1L, 8760L) else (durationDays.coerceIn(1, 365).toLong() * 24L)
+    get() = if (durationHours > 0L) durationHours.coerceIn(1L, 720L) else (durationDays.coerceIn(1, 30).toLong() * 24L)
 
   val effectiveDays: Int
     get() = ((effectiveHours + 23L) / 24L).toInt().coerceAtLeast(1)
@@ -48,7 +48,7 @@ data class VipKeyRecord(
 }
 
 fun formatKeyDurationHours(totalHours: Long): String {
-  val h = totalHours.coerceIn(1L, 8760L)
+  val h = totalHours.coerceIn(1L, 720L)
   val days = h / 24L
   val remHours = h % 24L
   return when {

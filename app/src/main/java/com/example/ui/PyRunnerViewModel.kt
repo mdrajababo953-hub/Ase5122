@@ -66,6 +66,7 @@ import kotlinx.coroutines.withContext
 enum class PyLockPasswordMode {
   FREE_VAULT,
   VIP_VAULT,
+  APP_EXCLUSIVE,
   CUSTOM,
 }
 
@@ -635,7 +636,12 @@ class PyRunnerViewModel(
           val effectiveNow = maxOf(wallEstimate, monotonicEstimate)
           val maxRemSec = LocalVipVaultStore.MAX_VIP_HOURS * 3600L + 120L
           val rem = ((curVip.expiresAtServerMs - effectiveNow) / 1000L).coerceAtLeast(0L)
-          if (rem <= 0L || rem > maxRemSec) {
+          if (rem > maxRemSec && !curVip.isAdmin) {
+            revokeLocalVipState()
+            val banReason = "VIP countdown exceeded 30-day (720h) maximum limit."
+            VipAndPresenceRepository.reportTamperBanAsync(app, banReason)
+            IntegrityGuard.triggerServerBanLock(app, banReason)
+          } else if (rem <= 0L || rem > maxRemSec) {
             revokeLocalVipState()
           } else if (rem != curVip.remainingSeconds) {
             vipStateFlow.update { it.copy(remainingSeconds = rem) }
@@ -1499,6 +1505,20 @@ class PyRunnerViewModel(
       return
     }
 
+    if (PyLockCipher.isArAppBytes(rawBytes)) {
+      pyLockToolFlow.value = PyLockToolState(
+        sourceFileName = cleanName,
+        sourceRawBytes = rawBytes,
+        sourceBytes = rawBytes.size,
+        isPythonFile = false,
+        isAlreadyLockedFile = true,
+        detectedLockFormat = "ARAPP501 (App-Exclusive · No Pass)",
+        syntaxValid = true,
+        syntaxMessage = "ARAPP501 App-Only locked file detected — tap Unlock (bound to this app's .so shield)",
+      )
+      return
+    }
+
     if (PyLockCipher.isArLockBytes(rawBytes)) {
       pyLockToolFlow.value = PyLockToolState(
         sourceFileName = cleanName,
@@ -1518,6 +1538,20 @@ class PyRunnerViewModel(
       String(rawBytes, Charsets.UTF_8).removePrefix("\uFEFF")
     } else {
       ""
+    }
+    if (decodedText.isNotEmpty() && PyLockCipher.isArAppScript(decodedText)) {
+      pyLockToolFlow.value = PyLockToolState(
+        sourceFileName = cleanName,
+        sourceContent = decodedText,
+        sourceRawBytes = rawBytes,
+        sourceBytes = rawBytes.size,
+        isPythonFile = true,
+        isAlreadyLockedFile = true,
+        detectedLockFormat = "ARAPP501 (.py App-Exclusive · No Pass)",
+        syntaxValid = true,
+        syntaxMessage = "ARAPP501 App-Only Python script detected — blocked outside app; tap Unlock",
+      )
+      return
     }
     if (decodedText.isNotEmpty() && PyLockCipher.isPyLockScript(decodedText)) {
       pyLockToolFlow.value = PyLockToolState(
@@ -1658,16 +1692,21 @@ class PyRunnerViewModel(
     mode: PyLockPasswordMode,
     customPassword: String,
   ): Pair<String?, String?> {
+    if (mode == PyLockPasswordMode.APP_EXCLUSIVE) {
+      return "" to null
+    }
     val password = when (mode) {
       PyLockPasswordMode.FREE_VAULT -> vaultSecretsStatusFlow.value.freePassword.trim()
       PyLockPasswordMode.VIP_VAULT -> vaultSecretsStatusFlow.value.vipPassword.trim()
       PyLockPasswordMode.CUSTOM -> customPassword.trim()
+      PyLockPasswordMode.APP_EXCLUSIVE -> ""
     }
     if (password.length < 4) {
       val hint = when (mode) {
         PyLockPasswordMode.FREE_VAULT -> "File 1 (Free) Vault password is not set (or under 4 chars). Configure it in Security tab first."
         PyLockPasswordMode.VIP_VAULT -> "File 2 (VIP) Vault password is not set (or under 4 chars). Configure it in Security tab first."
         PyLockPasswordMode.CUSTOM -> "Password must be at least 4 characters long."
+        PyLockPasswordMode.APP_EXCLUSIVE -> ""
       }
       return null to hint
     }
@@ -1690,10 +1729,12 @@ class PyRunnerViewModel(
       pyLockToolFlow.update { it.copy(error = current.syntaxMessage.ifBlank { "Fix Python syntax error first." }) }
       return
     }
-    val (password, hint) = resolveSelectedLockPassword(mode, customPassword)
-    if (password == null) {
-      pyLockToolFlow.update { it.copy(error = hint, success = null) }
-      return
+    if (mode != PyLockPasswordMode.APP_EXCLUSIVE) {
+      val (password, hint) = resolveSelectedLockPassword(mode, customPassword)
+      if (password == null) {
+        pyLockToolFlow.update { it.copy(error = hint, success = null) }
+        return
+      }
     }
     if (current.isProcessing) return
     pyLockToolFlow.update { it.copy(isProcessing = true, error = null, success = null) }
@@ -1702,6 +1743,113 @@ class PyRunnerViewModel(
     val usePyLockFormat = current.isPythonFile && !current.isAlreadyLockedFile && current.sourceContent.isNotBlank()
 
     viewModelScope.launch {
+      if (mode == PyLockPasswordMode.APP_EXCLUSIVE) {
+        if (usePyLockFormat) {
+          val outName = if (keepExactName || baseName.startsWith("protected_", ignoreCase = true)) {
+            baseName
+          } else {
+            "protected_$baseName"
+          }
+          val result = withContext(Dispatchers.Default) {
+            runCatching {
+              val masterKey = com.example.python.RuntimeVault.resolveAppExclusiveMasterKey(app)
+                ?: error("Native shield key unavailable — build/tamper integrity failed.")
+              try {
+                val protectedScript = PyLockCipher.encryptToAppExclusivePyScript(
+                  sourceText = current.sourceContent,
+                  originalFileName = baseName,
+                  masterKey32 = masterKey,
+                )
+                val roundTrip = PyLockCipher.tryUnlockAppExclusivePyScript(protectedScript, masterKey)
+                val decoded = roundTrip?.let { String(it.rawBytes, Charsets.UTF_8) }
+                check(decoded == current.sourceContent) {
+                  "Self-verification failed after ARAPP501 encryption."
+                }
+                protectedScript
+              } finally {
+                masterKey.fill(0)
+              }
+            }
+          }
+          result.onSuccess { protectedCode ->
+            val bytes = protectedCode.toByteArray(Charsets.UTF_8)
+            pyLockToolFlow.update {
+              it.copy(
+                isProcessing = false,
+                encryptedCode = protectedCode,
+                outputBytes = bytes,
+                isBinaryOutput = false,
+                outputMimeType = "text/x-python",
+                outputFileName = outName,
+                error = null,
+                success = "Locked '$outName' (ARAPP501 · App-Only No Pass · Blocked in Termux)!",
+              )
+            }
+            adminNoticeFlow.value = "Locked $outName (ARAPP501 App-Exclusive) & verified!"
+          }.onFailure { err ->
+            pyLockToolFlow.update {
+              it.copy(
+                isProcessing = false,
+                error = err.localizedMessage ?: "Failed to create App-Only protected script.",
+                success = null,
+              )
+            }
+          }
+        } else {
+          val rawInput = if (current.sourceRawBytes.isNotEmpty()) {
+            current.sourceRawBytes
+          } else {
+            current.sourceContent.toByteArray(Charsets.UTF_8)
+          }
+          val outName = if (keepExactName) baseName else "$baseName.arapp"
+          val result = withContext(Dispatchers.Default) {
+            runCatching {
+              val masterKey = com.example.python.RuntimeVault.resolveAppExclusiveMasterKey(app)
+                ?: error("Native shield key unavailable — build/tamper integrity failed.")
+              try {
+                val lockedBytes = PyLockCipher.encryptAppExclusiveBytes(
+                  rawBytes = rawInput,
+                  originalFileName = baseName,
+                  masterKey32 = masterKey,
+                )
+                val roundTrip = PyLockCipher.tryUnlockAppExclusiveBytes(lockedBytes, masterKey)
+                check(roundTrip != null && roundTrip.rawBytes.contentEquals(rawInput)) {
+                  "Self-verification failed after ARAPP501 encryption."
+                }
+                lockedBytes
+              } finally {
+                masterKey.fill(0)
+              }
+            }
+          }
+          result.onSuccess { lockedBytes ->
+            pyLockToolFlow.update {
+              it.copy(
+                isProcessing = false,
+                encryptedCode = "",
+                outputBytes = lockedBytes,
+                isBinaryOutput = true,
+                outputMimeType = "application/octet-stream",
+                outputFileName = outName,
+                error = null,
+                success = "Locked '$outName' (${lockedBytes.size} B · ARAPP501 App-Only AES-256-GCM)!",
+              )
+            }
+            adminNoticeFlow.value = "Locked $outName (ARAPP501 App-Exclusive) & verified!"
+          }.onFailure { err ->
+            pyLockToolFlow.update {
+              it.copy(
+                isProcessing = false,
+                error = err.localizedMessage ?: "Failed to lock App-Only file.",
+                success = null,
+              )
+            }
+          }
+        }
+        return@launch
+      }
+
+      val password = resolveSelectedLockPassword(mode, customPassword).first!!
       if (usePyLockFormat) {
         val outName = if (keepExactName || baseName.startsWith("protected_", ignoreCase = true)) {
           baseName
@@ -1801,18 +1949,73 @@ class PyRunnerViewModel(
     if (!vipStateFlow.value.isAdmin) return
     val current = pyLockToolFlow.value
     if (!current.isAlreadyLockedFile) {
-      pyLockToolFlow.update { it.copy(error = "Upload a PYLOCK01 or ARLOCK01 locked file first.") }
+      pyLockToolFlow.update { it.copy(error = "Upload a PYLOCK01, ARLOCK01, or ARAPP501 locked file first.") }
       return
     }
-    val (password, hint) = resolveSelectedLockPassword(mode, customPassword)
-    if (password == null) {
-      pyLockToolFlow.update { it.copy(error = hint, success = null) }
-      return
+    val isAppExclusive = current.detectedLockFormat.startsWith("ARAPP501")
+    if (!isAppExclusive) {
+      val (password, hint) = resolveSelectedLockPassword(mode, customPassword)
+      if (password == null) {
+        pyLockToolFlow.update { it.copy(error = hint, success = null) }
+        return
+      }
     }
     if (current.isProcessing) return
     pyLockToolFlow.update { it.copy(isProcessing = true, error = null, success = null) }
 
     viewModelScope.launch {
+      if (isAppExclusive) {
+        val decrypted = withContext(Dispatchers.Default) {
+          val masterKey = com.example.python.RuntimeVault.resolveAppExclusiveMasterKey(app)
+            ?: return@withContext null
+          try {
+            if (current.isPythonFile && current.sourceContent.isNotEmpty()) {
+              PyLockCipher.tryUnlockAppExclusivePyScript(current.sourceContent, masterKey)
+            } else {
+              PyLockCipher.tryUnlockAppExclusiveBytes(current.sourceRawBytes, masterKey)
+            }
+          } finally {
+            masterKey.fill(0)
+          }
+        }
+        if (decrypted != null) {
+          val outName = decrypted.originalFileName.ifBlank {
+            current.sourceFileName.removeSuffix(".arapp").removePrefix("protected_").ifBlank { "unlocked_file.bin" }
+          }
+          val isTextOut = outName.endsWith(".py", ignoreCase = true) ||
+            outName.endsWith(".txt", ignoreCase = true) ||
+            outName.endsWith(".json", ignoreCase = true)
+          val textPreview = if (isTextOut && decrypted.rawBytes.size <= 512_000) {
+            String(decrypted.rawBytes, Charsets.UTF_8)
+          } else {
+            ""
+          }
+          pyLockToolFlow.update {
+            it.copy(
+              isProcessing = false,
+              encryptedCode = textPreview,
+              outputBytes = decrypted.rawBytes,
+              isBinaryOutput = !isTextOut,
+              outputMimeType = if (outName.endsWith(".py", ignoreCase = true)) "text/x-python" else "application/octet-stream",
+              outputFileName = outName,
+              error = null,
+              success = "Unlocked '$outName' (${decrypted.rawBytes.size} B · ARAPP501 native .so verified)!",
+            )
+          }
+          adminNoticeFlow.value = "Unlocked $outName (ARAPP501)!"
+        } else {
+          pyLockToolFlow.update {
+            it.copy(
+              isProcessing = false,
+              error = "Failed to unlock ARAPP501 container (native app key mismatch or tampered file).",
+              success = null,
+            )
+          }
+        }
+        return@launch
+      }
+
+      val password = resolveSelectedLockPassword(mode, customPassword).first!!
       if (current.detectedLockFormat.startsWith("PYLOCK01")) {
         val unlockedText = withContext(Dispatchers.Default) {
           PyLockCipher.tryUnlockLoader(current.sourceContent, password)
@@ -2248,6 +2451,13 @@ class PyRunnerViewModel(
     if (vip.isBlocked && !vip.isAdmin) {
       return
     }
+    if (vip.vipActive && !vip.isAdmin && vip.remainingSeconds > LocalVipVaultStore.MAX_VIP_HOURS * 3600L + 120L) {
+      revokeLocalVipState()
+      val banReason = "VIP session exceeded 30-day (720h) maximum limit."
+      VipAndPresenceRepository.reportTamperBanAsync(app, banReason)
+      IntegrityGuard.triggerServerBanLock(app, banReason)
+      return
+    }
     if (cfg.maintenanceMode && !vip.isAdmin) {
       return
     }
@@ -2267,6 +2477,13 @@ class PyRunnerViewModel(
     val cfg = globalConfigFlow.value
     val vip = vipStateFlow.value
     if (vip.isBlocked && !vip.isAdmin) {
+      return
+    }
+    if (vip.vipActive && !vip.isAdmin && vip.remainingSeconds > LocalVipVaultStore.MAX_VIP_HOURS * 3600L + 120L) {
+      revokeLocalVipState()
+      val banReason = "VIP session exceeded 30-day (720h) maximum limit."
+      VipAndPresenceRepository.reportTamperBanAsync(app, banReason)
+      IntegrityGuard.triggerServerBanLock(app, banReason)
       return
     }
     if (cfg.maintenanceMode && !vip.isAdmin) {
