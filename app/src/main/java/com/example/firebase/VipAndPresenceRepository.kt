@@ -13,6 +13,7 @@ import com.example.python.IntegrityGuard
 import com.example.python.RuntimeVault
 import com.example.security.PlayIntegrityHelper
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
@@ -2298,6 +2299,42 @@ class VipAndPresenceRepository(
     vaultStore.clearAdminVercelDraft()
   }
 
+  fun resolveBuiltinGatewayCredentials(): VercelAdminSecrets? {
+    val projectId = runCatching { FirebaseApp.getInstance().options.projectId.orEmpty() }.getOrDefault("")
+    val dbId = runCatching { appContext.getString(R.string.firestore_database_id) }.getOrDefault("(default)")
+    val creds = RuntimeVault.resolveBuiltinGatewaySecrets(
+      context = appContext,
+      firebaseProjectId = projectId,
+      firestoreDbId = dbId,
+      adminEmail = ADMIN_EMAIL,
+    ) ?: return null
+    return VercelAdminSecrets(
+      hmacSecret = creds.hmacSecret,
+      requestPass = creds.requestPass,
+      adminSecret = creds.adminSecret,
+      masterKey = creds.masterKey,
+      usingBuiltinPassport = true,
+    )
+  }
+
+  fun resetVercelToBuiltinPassport(currentUrl: String = ""): VercelAdminSecrets? {
+    val builtin = resolveBuiltinGatewayCredentials() ?: return null
+    val currentDraft = if (hasActiveAdminSessionFast()) {
+      vaultStore.loadAdminVercelDraft(computeDeviceShieldId(appContext))
+    } else {
+      null
+    }
+    val next = builtin.copy(
+      endpointUrl = currentUrl.trim().ifBlank { currentDraft?.endpointUrl.orEmpty() },
+      certPinsCsv = currentDraft?.certPinsCsv.orEmpty(),
+      usingBuiltinPassport = true,
+    )
+    if (hasActiveAdminSessionFast()) {
+      vaultStore.saveAdminVercelDraft(computeDeviceShieldId(appContext), next)
+    }
+    return next
+  }
+
   suspend fun loadVercelAdminSecrets(): VercelAdminSecrets {
     val cfg = try {
       fetchGlobalConfigOnce(force = false)
@@ -2309,6 +2346,7 @@ class VipAndPresenceRepository(
     val listToken = resolveEffectiveAdminListToken()
     val isAdminNow = isGoogle || HEX64_REGEX.matches(listToken)
     val localDraft = if (isAdminNow) vaultStore.loadAdminVercelDraft(devId) else null
+    val builtin = if (isAdminNow) resolveBuiltinGatewayCredentials() else null
     var adminSecretPlain = ""
     val snap = try {
       if (HEX64_REGEX.matches(listToken)) {
@@ -2337,27 +2375,41 @@ class VipAndPresenceRepository(
         ).orEmpty()
       }
     }
+
     val resolvedUrl = cfg.vercelApiUrl.ifBlank { localDraft?.endpointUrl.orEmpty() }
-    val resolvedHmac = cfg.vercelHmacKey.ifBlank {
-      localDraft?.hmacSecret.orEmpty().ifBlank { VercelApiGenerator.generateHexSecret(32) }
+    val hasVerifiedRemote = cfg.vercelApiUrl.isNotBlank() && cfg.vercelCertPins.isNotBlank()
+    val matchesBuiltinRemote = !hasVerifiedRemote ||
+      (builtin != null && cfg.vercelHmacKey == builtin.hmacSecret && cfg.vercelRequestPass == builtin.requestPass)
+
+    val useBuiltin = builtin != null &&
+      (localDraft == null || localDraft.usingBuiltinPassport) &&
+      matchesBuiltinRemote
+
+    val merged = if (useBuiltin && builtin != null) {
+      VercelAdminSecrets(
+        endpointUrl = resolvedUrl,
+        certPinsCsv = cfg.vercelCertPins.ifBlank { localDraft?.certPinsCsv.orEmpty() },
+        hmacSecret = builtin.hmacSecret,
+        requestPass = builtin.requestPass,
+        adminSecret = builtin.adminSecret,
+        masterKey = builtin.masterKey,
+        usingBuiltinPassport = true,
+      )
+    } else {
+      val fallbackHmac = builtin?.hmacSecret ?: VercelApiGenerator.generateHexSecret(32)
+      val fallbackReq = builtin?.requestPass ?: VercelApiGenerator.generateStrongPasscode(20)
+      val fallbackAdmin = builtin?.adminSecret ?: VercelApiGenerator.generateStrongPasscode(22)
+      val fallbackMaster = builtin?.masterKey ?: VercelApiGenerator.generateHexSecret(32)
+      VercelAdminSecrets(
+        endpointUrl = resolvedUrl,
+        certPinsCsv = cfg.vercelCertPins.ifBlank { localDraft?.certPinsCsv.orEmpty() },
+        hmacSecret = cfg.vercelHmacKey.ifBlank { localDraft?.hmacSecret.orEmpty().ifBlank { fallbackHmac } },
+        requestPass = cfg.vercelRequestPass.ifBlank { localDraft?.requestPass.orEmpty().ifBlank { fallbackReq } },
+        adminSecret = adminSecretPlain.ifBlank { localDraft?.adminSecret.orEmpty().ifBlank { fallbackAdmin } },
+        masterKey = localDraft?.masterKey.orEmpty().ifBlank { fallbackMaster },
+        usingBuiltinPassport = false,
+      )
     }
-    val resolvedReqPass = cfg.vercelRequestPass.ifBlank {
-      localDraft?.requestPass.orEmpty().ifBlank { VercelApiGenerator.generateStrongPasscode(20) }
-    }
-    val resolvedAdmin = adminSecretPlain.ifBlank {
-      localDraft?.adminSecret.orEmpty().ifBlank { VercelApiGenerator.generateStrongPasscode(22) }
-    }
-    val resolvedMaster = localDraft?.masterKey.orEmpty().ifBlank {
-      VercelApiGenerator.generateHexSecret(32)
-    }
-    val merged = VercelAdminSecrets(
-      endpointUrl = resolvedUrl,
-      certPinsCsv = cfg.vercelCertPins.ifBlank { localDraft?.certPinsCsv.orEmpty() },
-      hmacSecret = resolvedHmac,
-      requestPass = resolvedReqPass,
-      adminSecret = resolvedAdmin,
-      masterKey = resolvedMaster,
-    )
     if (isAdminNow) {
       vaultStore.saveAdminVercelDraft(devId, merged)
     }

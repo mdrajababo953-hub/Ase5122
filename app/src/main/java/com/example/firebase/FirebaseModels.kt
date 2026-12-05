@@ -189,6 +189,7 @@ data class VercelAdminSecrets(
   val requestPass: String = "",
   val adminSecret: String = "",
   val masterKey: String = "",
+  val usingBuiltinPassport: Boolean = true,
 )
 
 @Keep

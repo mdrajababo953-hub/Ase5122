@@ -272,10 +272,22 @@ object VercelApiClient {
         val json = runCatching { JSONObject(rawBody) }.getOrNull()
         if (!resp.isSuccessful || json == null) {
           val rawErr = json?.optString("error")?.takeIf { it.isNotBlank() }.orEmpty()
-          val errMsg = if (resp.code == 503 || rawErr.contains("incomplete", ignoreCase = true)) {
-            "এই লিংকে পুরানো বা Secret-বিহীন api/v5.js চালু আছে। উপর থেকে নতুন 'Save / Copy api/v5.js' নিয়ে Vercel-এ আপলোড করুন (সব Secret ও Admin Panel এখন ফাইলের ভিতরেই অটো-যুক্ত থাকে), তারপর Verify দিন।"
-          } else {
-            rawErr.ifBlank { "Vercel server error (${resp.code})" }
+          val errCode = json?.optString("code").orEmpty()
+          val errMsg = when {
+            resp.code == 404 ->
+              "Vercel-এ /api/v5 পাওয়া যায়নি (HTTP 404)। ফাইলটি আপনার প্রজেক্টের 'api/v5.js' ফোল্ডারে রেখে Redeploy করুন।"
+            json == null && (resp.code == 401 || resp.code == 403) ->
+              "Vercel Deployment Protection বা SSO Auth চালু আছে (HTTP ${resp.code})। Vercel Settings -> Deployment Protection বন্ধ করুন।"
+            resp.code == 405 ->
+              "এই লিংকটি Serverless Function হিসেবে চলছে না (HTTP 405)। 'api/v5.js' ও 'vercel.json' ঠিকভাবে ডিপ্লয় করুন।"
+            resp.code == 503 || rawErr.contains("incomplete", ignoreCase = true) ->
+              "এই লিংকে পুরানো বা Secret-বিহীন api/v5.js চালু আছে। উপর থেকে নতুন 'Save / Copy api/v5.js' নিয়ে Vercel-এ আপলোড করুন, তারপর Verify দিন।"
+            errCode == "EXPIRED_NONCE" ->
+              "ফোনের ঘড়ি (Date/Time) ৯০ সেকেন্ডের বেশি অমিল। ফোনের Settings -> Date & Time 'Automatic' করে আবার Verify দিন।"
+            resp.code == 401 || resp.code == 403 ->
+              "এই Vercel লিংকের api/v5.js-এর সাথে অ্যাপের Hidden Passport মেলেনি ($rawErr)। উপর থেকে নতুন 'Save / Copy api/v5.js' নিয়ে Vercel-এ Redeploy করুন।"
+            else ->
+              rawErr.ifBlank { "Vercel server error (HTTP ${resp.code})" }
           }
           return VercelVerifyResult(ok = false, message = errMsg)
         }
@@ -292,7 +304,7 @@ object VercelApiClient {
         if (!okFlag || echoNonce != nonce || !constantTimeEquals(respSig, expectedRespSig)) {
           return VercelVerifyResult(
             ok = false,
-            message = "Vercel response signature বা HMAC secret মেলেনি।",
+            message = "Vercel response signature বা Hidden Passport HMAC মেলেনি। নতুন api/v5.js ডিপ্লয় করে আবার চেষ্টা করুন।",
           )
         }
         if (!masterReady) {

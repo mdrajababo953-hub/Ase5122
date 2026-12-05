@@ -618,6 +618,7 @@ fun PyRunnerScreen() {
       onSaveVaultPasswords = viewModel::saveAdminVaultPasswords,
       onVerifyVercelEndpoint = viewModel::verifyAndPinVercelEndpoint,
       onSaveVercelDraft = viewModel::saveVercelSetupDraft,
+      onResetVercelToBuiltinPassport = viewModel::resetVercelToBuiltinPassport,
       onClearVercelVerifyMessages = viewModel::clearVercelVerifyMessages,
       onPinCurrentApkSignature = viewModel::pinCurrentApkSignature,
       onClearPinnedSignatures = viewModel::clearPinnedApkSignatures,

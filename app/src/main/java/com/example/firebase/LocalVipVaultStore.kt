@@ -219,6 +219,8 @@ class LocalVipVaultStore(context: Context) {
       put("requestPass", draft.requestPass.trim())
       put("adminSecret", draft.adminSecret.trim())
       put("masterKey", draft.masterKey.trim())
+      put("usingBuiltinPassport", draft.usingBuiltinPassport)
+      put("passportVersion", 2)
     }.toString()
     HardwareCryptoVault.writeSealedBytes(
       context = appContext,
@@ -239,13 +241,22 @@ class LocalVipVaultStore(context: Context) {
       val text = String(raw, Charsets.UTF_8)
       raw.fill(0)
       val obj = JSONObject(text)
+      val passportVer = obj.optInt("passportVersion", 1)
+      val certPins = obj.optString("certPinsCsv", "")
+      // Automatically migrate legacy v1 unverified random drafts to v2 Built-in .so Hidden Passport
+      val useBuiltin = if (passportVer < 2 && certPins.isBlank()) {
+        true
+      } else {
+        obj.optBoolean("usingBuiltinPassport", true)
+      }
       VercelAdminSecrets(
         endpointUrl = obj.optString("endpointUrl", ""),
-        certPinsCsv = obj.optString("certPinsCsv", ""),
+        certPinsCsv = certPins,
         hmacSecret = obj.optString("hmacSecret", ""),
         requestPass = obj.optString("requestPass", ""),
         adminSecret = obj.optString("adminSecret", ""),
         masterKey = obj.optString("masterKey", ""),
+        usingBuiltinPassport = useBuiltin,
       )
     } catch (_: Throwable) {
       null

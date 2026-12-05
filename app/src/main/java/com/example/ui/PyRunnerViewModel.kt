@@ -1192,6 +1192,7 @@ class PyRunnerViewModel(
     requestPass: String,
     adminSecret: String,
     masterKey: String,
+    usingBuiltinPassport: Boolean = false,
   ) {
     if (!vipStateFlow.value.isAdmin) return
     val current = vercelAdminSecretsFlow.value
@@ -1201,16 +1202,31 @@ class PyRunnerViewModel(
       requestPass = requestPass.trim(),
       adminSecret = adminSecret.trim(),
       masterKey = masterKey.trim(),
+      usingBuiltinPassport = usingBuiltinPassport,
     )
     vercelAdminSecretsFlow.value = updated
     repo.saveAdminVercelDraft(updated)
   }
 
+  fun resetVercelToBuiltinPassport(currentUrl: String) {
+    if (!vipStateFlow.value.isAdmin) return
+    val next = repo.resetVercelToBuiltinPassport(currentUrl)
+    if (next == null) {
+      vercelVerifyOkFlow.value = false
+      vercelVerifyMessageFlow.value = "নেটিভ .so Hidden Passport লোড ব্যর্থ হয়েছে (ইনটেগ্রিটি যাচাই করুন)।"
+      return
+    }
+    vercelAdminSecretsFlow.value = next
+    vercelVerifyOkFlow.value = null
+    vercelVerifyMessageFlow.value = "নেটিভ libariyan_shield.so Hidden Passport পুনরায় সেট করা হয়েছে।"
+    adminNoticeFlow.value = "Built-in .so Hidden Passport active — paste Vercel URL & tap Verify!"
+  }
+
   fun verifyAndPinVercelEndpoint(
     rawUrl: String,
-    hmacSecret: String,
-    requestPass: String,
-    adminSecret: String,
+    hmacSecret: String = "",
+    requestPass: String = "",
+    adminSecret: String = "",
     masterKey: String = "",
   ) {
     if (!IntegrityGuard.verifyOrExit(app)) return
@@ -1218,24 +1234,53 @@ class PyRunnerViewModel(
     if (vercelVerifyInProgressFlow.value) return
     vercelVerifyInProgressFlow.value = true
     vercelVerifyOkFlow.value = null
-    vercelVerifyMessageFlow.value = "1/3 · Vercel API, Secrets ও TLS Certificate যাচাই হচ্ছে…"
+    vercelVerifyMessageFlow.value = "1/4 · .so Hidden Passport দিয়ে Vercel Gateway যাচাই হচ্ছে…"
 
     viewModelScope.launch {
       val cleanUrl = rawUrl.trim()
-      val cleanHmac = hmacSecret.trim()
-      val cleanReqPass = requestPass.trim()
-      val cleanAdmin = adminSecret.trim()
-      val cleanMaster = masterKey.trim().ifBlank { vercelAdminSecretsFlow.value.masterKey }
+      val currentSecrets = vercelAdminSecretsFlow.value
+      val builtin = repo.resolveBuiltinGatewayCredentials()
+      val useBuiltin = currentSecrets.usingBuiltinPassport ||
+        (hmacSecret.isBlank() && requestPass.isBlank() && adminSecret.isBlank())
 
-      repo.saveAdminVercelDraft(
-        vercelAdminSecretsFlow.value.copy(
-          endpointUrl = cleanUrl,
-          hmacSecret = cleanHmac,
-          requestPass = cleanReqPass,
-          adminSecret = cleanAdmin,
-          masterKey = cleanMaster,
-        ),
+      if (useBuiltin && builtin == null) {
+        vercelVerifyInProgressFlow.value = false
+        vercelVerifyOkFlow.value = false
+        vercelVerifyMessageFlow.value = "নেটিভ .so Hidden Passport পাওয়া যায়নি (সিকিউরিটি যাচাই ব্যর্থ)।"
+        return@launch
+      }
+
+      val cleanHmac = if (useBuiltin && builtin != null) {
+        builtin.hmacSecret
+      } else {
+        hmacSecret.trim().ifBlank { currentSecrets.hmacSecret }
+      }
+      val cleanReqPass = if (useBuiltin && builtin != null) {
+        builtin.requestPass
+      } else {
+        requestPass.trim().ifBlank { currentSecrets.requestPass }
+      }
+      val cleanAdmin = if (useBuiltin && builtin != null) {
+        builtin.adminSecret
+      } else {
+        adminSecret.trim().ifBlank { currentSecrets.adminSecret }
+      }
+      val cleanMaster = if (useBuiltin && builtin != null) {
+        builtin.masterKey
+      } else {
+        masterKey.trim().ifBlank { currentSecrets.masterKey }
+      }
+
+      val pendingDraft = currentSecrets.copy(
+        endpointUrl = cleanUrl,
+        hmacSecret = cleanHmac,
+        requestPass = cleanReqPass,
+        adminSecret = cleanAdmin,
+        masterKey = cleanMaster,
+        usingBuiltinPassport = useBuiltin,
       )
+      vercelAdminSecretsFlow.value = pendingDraft
+      repo.saveAdminVercelDraft(pendingDraft)
 
       val res = withContext(Dispatchers.IO) {
         VercelApiClient.verifyAndPinEndpoint(
@@ -1252,7 +1297,8 @@ class PyRunnerViewModel(
         return@launch
       }
 
-      vercelVerifyMessageFlow.value = "2/3 · Firebase ও সব V5 অ্যাপে API এবং TLS Pin সেটআপ হচ্ছে…"
+      vercelVerifyMessageFlow.value = "2/4 · SSL/TLS SPKI Pin ও Hidden Passport কনফার্ম হয়েছে…"
+      vercelVerifyMessageFlow.value = "3/4 · Firebase ও সব V5 অ্যাপে API এবং TLS Pin অটো-সেটআপ হচ্ছে…"
       val saveRes = repo.saveVerifiedVercelConfig(
         normalizedUrl = res.normalizedUrl,
         certPinsCsv = res.certPinsCsv,
@@ -1278,16 +1324,17 @@ class PyRunnerViewModel(
         requestPass = updatedCfg.vercelRequestPass,
         adminSecret = cleanAdmin,
         masterKey = cleanMaster,
+        usingBuiltinPassport = useBuiltin,
       )
       vercelAdminSecretsFlow.value = savedSecrets
       repo.saveAdminVercelDraft(savedSecrets)
 
-      // Stage 3: Automatically seal & sync Free/VIP archive vault passwords through the new Vercel API
+      // Stage 4: Automatically seal & sync Free/VIP archive vault passwords through the new Vercel API
       val vault = vaultSecretsStatusFlow.value
       var vaultAutoSealed = false
       var vaultWarning = ""
       if (vault.freePassword.isNotBlank() && vault.vipPassword.isNotBlank()) {
-        vercelVerifyMessageFlow.value = "3/3 · Free ও VIP Vault পাসওয়ার্ড Vercel API-তে অটো-সেটআপ হচ্ছে…"
+        vercelVerifyMessageFlow.value = "4/4 · Free ও VIP Vault পাসওয়ার্ড Vercel API-তে অটো-সিল হচ্ছে…"
         val sealRes = repo.saveAdminRuntimeVaultPasswords(
           freePassword = vault.freePassword,
           vipPassword = vault.vipPassword,
@@ -1309,12 +1356,12 @@ class PyRunnerViewModel(
       if (vaultWarning.isNotBlank()) {
         vercelVerifyOkFlow.value = true
         vercelVerifyMessageFlow.value =
-          "API & TLS Pin সেটআপ সম্পন্ন হয়েছে! (Vault sync সতর্কতা: $vaultWarning)"
+          "API & TLS Pin সেটআপ সম্পন্ন হয়েছে! (Vault সতর্কতা: $vaultWarning)"
         adminNoticeFlow.value = "Vercel V5 API & TLS Pin configured (check Vault password sync)."
       } else {
         vercelVerifyOkFlow.value = true
         vercelVerifyMessageFlow.value = if (vaultAutoSealed) {
-          "সম্পূর্ণ সেটআপ সম্পন্ন! Vercel API, Built-in Web Admin Panel, TLS Pin ও Free/VIP Vault সংযুক্ত হয়েছে।"
+          "১০০% অটো-সেটআপ সম্পন্ন! .so Hidden Passport, API, TLS Pin, Web Admin Panel ও Free/VIP Vault সব সংযুক্ত।"
         } else {
           "ভেরিফাই ও TLS Pin সফল! নিচ থেকে Free/VIP পাসওয়ার্ড সেভ করলে অটো Vercel Vault-এ যুক্ত হবে।"
         }

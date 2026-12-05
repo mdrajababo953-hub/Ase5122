@@ -15,6 +15,13 @@ internal class VerifiedRuntimeBundle(
   val sealedVipName: ByteArray,
 )
 
+internal data class BuiltinGatewayCredentials(
+  val hmacSecret: String,
+  val requestPass: String,
+  val adminSecret: String,
+  val masterKey: String,
+)
+
 internal object RuntimeVault {
   private const val LUT_ASSET_NAME = "cyber_lut.dat"
   private const val LUT_SIZE = 4096
@@ -156,8 +163,78 @@ internal object RuntimeVault {
     0xA0.toByte(), 0x9A.toByte(), 0x5F.toByte(), 0x4D.toByte(), 0x87.toByte(), 0x0C.toByte(), 0x3D.toByte(), 0xD5.toByte(),
   )
 
+  private val HASH_GATEWAY_VP = byteArrayOf(
+    0x5B.toByte(), 0x56.toByte(), 0xC8.toByte(), 0xA9.toByte(), 0x69.toByte(), 0xEE.toByte(), 0xA1.toByte(), 0x6D.toByte(),
+    0x47.toByte(), 0x59.toByte(), 0x58.toByte(), 0x25.toByte(), 0xCF.toByte(), 0xD7.toByte(), 0x3B.toByte(), 0x92.toByte(),
+    0x3B.toByte(), 0xCA.toByte(), 0xA7.toByte(), 0x1F.toByte(), 0xB5.toByte(), 0xBC.toByte(), 0xED.toByte(), 0x7F.toByte(),
+    0x1E.toByte(), 0x26.toByte(), 0x34.toByte(), 0x5C.toByte(), 0x76.toByte(), 0x20.toByte(), 0x7A.toByte(), 0xB8.toByte(),
+  )
+
+  private const val PASSPORT_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789@#%*"
+
   private fun sha256(bytes: ByteArray): ByteArray {
     return MessageDigest.getInstance("SHA-256").digest(bytes)
+  }
+
+  private fun deriveTokenString(digest: ByteArray, length: Int): String {
+    val sb = StringBuilder(length)
+    for (i in 0 until length) {
+      val b = digest[i % digest.size].toInt() and 0xFF
+      val extra = digest[(i * 7 + 3) % digest.size].toInt() and 0xFF
+      sb.append(PASSPORT_ALPHABET[(b + extra) % PASSPORT_ALPHABET.length])
+    }
+    return sb.toString()
+  }
+
+  internal fun deriveGatewayCredentialsFromSeed(
+    seedBytes: ByteArray,
+    firebaseProjectId: String,
+    firestoreDbId: String,
+    adminEmail: String,
+  ): BuiltinGatewayCredentials {
+    val seedHex = seedBytes.joinToString("") { "%02x".format(it) }
+    val ctxTail = "${firebaseProjectId.trim()}|${firestoreDbId.trim()}|${adminEmail.trim().lowercase()}"
+    val hmacDigest = sha256("ARIYAN_V5_GW_HMAC|$seedHex|$ctxTail".toByteArray(Charsets.UTF_8))
+    val reqDigest = sha256("ARIYAN_V5_GW_REQ|$seedHex|$ctxTail".toByteArray(Charsets.UTF_8))
+    val adminDigest = sha256("ARIYAN_V5_GW_ADMIN|$seedHex|$ctxTail".toByteArray(Charsets.UTF_8))
+    val masterDigest = sha256("ARIYAN_V5_GW_MASTER|$seedHex|$ctxTail".toByteArray(Charsets.UTF_8))
+    return BuiltinGatewayCredentials(
+      hmacSecret = hmacDigest.joinToString("") { "%02x".format(it) },
+      requestPass = deriveTokenString(reqDigest, 24),
+      adminSecret = deriveTokenString(adminDigest, 26),
+      masterKey = masterDigest.joinToString("") { "%02x".format(it) },
+    )
+  }
+
+  fun resolveBuiltinGatewaySecrets(
+    context: Context,
+    firebaseProjectId: String,
+    firestoreDbId: String,
+    adminEmail: String,
+  ): BuiltinGatewayCredentials? {
+    val appCtx = context.applicationContext
+    if (NativeShieldBridge.isRobolectricHost()) {
+      // Deterministic Robolectric host seed (never used on real devices; devices always unseal .so slot 7)
+      val hostSeed = sha256("ROBOLECTRIC_HOST_V5|${appCtx.packageName}|${appCtx.getString(com.example.R.string.app_name)}".toByteArray(Charsets.UTF_8))
+      return deriveGatewayCredentialsFromSeed(hostSeed, firebaseProjectId, firestoreDbId, adminEmail)
+    }
+    if (!NativeShieldBridge.verifyNativeShield(appCtx)) return null
+    return try {
+      val appName = appCtx.getString(com.example.R.string.app_name)
+      val pkgName = appCtx.packageName
+      val lut = appCtx.assets.open(LUT_ASSET_NAME).use { it.readBytes() }
+      val nativeSeed = NativeShieldBridge.unsealNativeSlot(appName, pkgName, lut, 7) ?: return null
+      try {
+        if (nativeSeed.size != 32 || !MessageDigest.isEqual(sha256(nativeSeed), HASH_GATEWAY_VP)) {
+          return null
+        }
+        deriveGatewayCredentialsFromSeed(nativeSeed, firebaseProjectId, firestoreDbId, adminEmail)
+      } finally {
+        nativeSeed.fill(0)
+      }
+    } catch (_: Throwable) {
+      null
+    }
   }
 
   internal fun isAppNameDigestValid(candidate: String): Boolean {

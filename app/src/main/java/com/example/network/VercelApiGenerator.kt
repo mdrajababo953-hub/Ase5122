@@ -285,6 +285,43 @@ object VercelApiGenerator {
       |  return null;
       |}
       |
+      |function toFsValue(val) {
+      |  if (val === null || val === undefined) return { nullValue: null };
+      |  if (typeof val === 'boolean') return { booleanValue: val };
+      |  if (typeof val === 'number') {
+      |    return Number.isInteger(val) ? { integerValue: String(val) } : { doubleValue: val };
+      |  }
+      |  if (val instanceof Date) return { timestampValue: val.toISOString() };
+      |  return { stringValue: String(val) };
+      |}
+      |
+      |async function patchFirestoreDoc(pathSegments, fieldMap, mergeFields) {
+      |  const token = await getGoogleAccessToken().catch(() => '');
+      |  if (!token) throw new Error('FIREBASE_SERVICE_ACCOUNT_JSON not configured in Vercel Env Vars');
+      |  const baseUrl = fsDocUrl(pathSegments);
+      |  if (!baseUrl) throw new Error('Firestore project/db missing');
+      |  const query = Array.isArray(mergeFields) && mergeFields.length > 0
+      |    ? '?' + mergeFields.map(f => 'updateMask.fieldPaths=' + encodeURIComponent(f)).join('&')
+      |    : '';
+      |  const fields = {};
+      |  for (const [k, v] of Object.entries(fieldMap)) {
+      |    fields[k] = toFsValue(v);
+      |  }
+      |  const resp = await fetch(baseUrl + query, {
+      |    method: 'PATCH',
+      |    headers: {
+      |      'Content-Type': 'application/json',
+      |      Authorization: 'Bearer ' + token,
+      |    },
+      |    body: JSON.stringify({ fields }),
+      |  });
+      |  if (!resp.ok) {
+      |    const txt = await resp.text().catch(() => '');
+      |    throw new Error('Firestore write HTTP ' + resp.status + (txt ? ': ' + txt.slice(0, 140) : ''));
+      |  }
+      |  return true;
+      |}
+      |
       |async function fetchFirestoreDoc(...pathSegments) {
       |  const url = fsDocUrl(pathSegments);
       |  if (!url) return null;
@@ -337,48 +374,105 @@ object VercelApiGenerator {
       |  const projectId = (process.env.FIRESTORE_PROJECT_ID || DEFAULT_PROJECT_ID).trim() || '(unset)';
       |  const dbId = (process.env.FIRESTORE_DB_ID || DEFAULT_DB_ID || '(default)').trim();
       |  const ready = Boolean(cfg.hmacSecret && cfg.requestPass && cfg.adminSecret && cfg.masterKey);
+      |  const saConfigured = Boolean((process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '').trim());
       |  const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
       |  return '<!doctype html><html lang="en"><head><meta charset="utf-8"/>' +
       |    '<meta name="viewport" content="width=device-width,initial-scale=1"/>' +
-      |    '<title>ARIYAN V5 Shield · API Admin Panel</title>' +
+      |    '<title>ARIYAN V5 Shield · Built-in Web Admin Panel</title>' +
       |    '<style>' +
-      |    'body{margin:0;background:#070b14;color:#eef2ff;font-family:system-ui,-apple-system,sans-serif;padding:20px;}' +
-      |    '.wrap{max-width:620px;margin:0 auto;display:grid;gap:14px;}' +
-      |    '.card{background:#0f172a;border:1px solid rgba(250,204,21,.28);border-radius:16px;padding:16px;}' +
-      |    '.row{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:6px 0;border-bottom:1px solid rgba(148,163,184,.12);font-size:13px;}' +
-      |    '.row:last-child{border-bottom:none;}' +
-      |    '.badge{padding:4px 10px;border-radius:999px;font-weight:700;font-size:11px;background:' + (ready ? 'rgba(16,185,129,.18);color:#34d399;border:1px solid #10b981;' : 'rgba(244,63,94,.18);color:#fb7185;border:1px solid #f43f5e;') + '}' +
-      |    'h1{margin:0;font-size:18px;color:#facc15;} .muted{color:#94a3b8;font-size:12px;margin:6px 0 0;}' +
-      |    'input,button{width:100%;box-sizing:border-box;border-radius:10px;padding:11px 12px;font-size:13px;margin-top:8px;}' +
-      |    'input{background:#020617;color:#f8fafc;border:1px solid #334155;}' +
-      |    'button{background:#facc15;color:#111827;border:none;font-weight:800;cursor:pointer;}' +
-      |    'button:disabled{opacity:.6;} pre{background:#020617;border:1px solid #1e293b;border-radius:10px;padding:10px;font-size:11.5px;overflow:auto;color:#38bdf8;white-space:pre-wrap;}' +
+      |    ':root{--bg:#060913;--card:#0e1629;--border:rgba(250,204,21,.28);--gold:#facc15;--cyan:#38bdf8;--green:#34d399;--red:#fb7185;--muted:#94a3b8;}' +
+      |    '*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at top right,rgba(56,189,248,.12),transparent 42%),radial-gradient(circle at top left,rgba(250,204,21,.10),transparent 38%),var(--bg);color:#eef2ff;font-family:system-ui,-apple-system,sans-serif;padding:16px;}' +
+      |    '.wrap{max-width:740px;margin:0 auto;display:grid;gap:14px;}' +
+      |    '.card{background:var(--card);border:1px solid var(--border);border-radius:16px;padding:16px;box-shadow:0 12px 30px rgba(0,0,0,.35);}' +
+      |    '.hdr{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;}' +
+      |    '.row{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:7px 0;border-bottom:1px solid rgba(148,163,184,.12);font-size:13px;}' +
+      |    '.row:last-child{border-bottom:none}' +
+      |    '.badge{padding:4px 10px;border-radius:999px;font-weight:800;font-size:10.5px;letter-spacing:.4px;}' +
+      |    '.ok{background:rgba(16,185,129,.16);color:var(--green);border:1px solid rgba(16,185,129,.55);}' +
+      |    '.warn{background:rgba(250,204,21,.15);color:var(--gold);border:1px solid rgba(250,204,21,.5);}' +
+      |    '.err{background:rgba(244,63,94,.16);color:var(--red);border:1px solid rgba(244,63,94,.55);}' +
+      |    'h1{margin:0;font-size:17px;color:var(--gold);} h2{margin:0 0 8px;font-size:14px;color:var(--cyan);}' +
+      |    '.muted{color:var(--muted);font-size:12px;line-height:1.45;margin:6px 0 0;}' +
+      |    '.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin-top:8px;}' +
+      |    'input,select{width:100%;border-radius:10px;padding:10px 12px;font-size:13px;margin-top:6px;background:#020617;color:#f8fafc;border:1px solid #334155;}' +
+      |    'button{width:100%;border-radius:10px;padding:11px 14px;font-size:13px;margin-top:10px;background:var(--gold);color:#111827;border:none;font-weight:800;cursor:pointer;}' +
+      |    'button.sec{background:#1e293b;color:var(--cyan);border:1px solid rgba(56,189,248,.4);}' +
+      |    'button.danger{background:rgba(244,63,94,.2);color:var(--red);border:1px solid rgba(244,63,94,.5);}' +
+      |    'button:disabled{opacity:.55;cursor:not-allowed}' +
+      |    '.tabs{display:flex;gap:8px;flex-wrap:wrap;} .tab{width:auto;margin-top:0;padding:8px 12px;font-size:12px;background:#020617;color:var(--muted);border:1px solid #334155;}' +
+      |    '.tab.active{background:var(--gold);color:#111827;border-color:var(--gold);}' +
+      |    'pre{background:#020617;border:1px solid #1e293b;border-radius:10px;padding:10px;font-size:11.5px;overflow:auto;color:var(--cyan);white-space:pre-wrap;margin:10px 0 0;}' +
+      |    '.hide{display:none}' +
       |    '</style></head><body><div class="wrap">' +
-      |    '<div class="card"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">' +
-      |    '<h1>ARIYAN V5 API ADMIN PANEL</h1><span class="badge">' + (ready ? 'ARMED & READY' : 'SETUP NEEDED') + '</span></div>' +
-      |    '<p class="muted">Self-contained Serverless Gateway running inside api/v5.js. Open your Android App Admin Panel → Security and tap Verify to pin TLS automatically.</p></div>' +
+      |    '<div class="card"><div class="hdr"><div><h1>ARIYAN V5 SHIELD · BUILT-IN WEB ADMIN</h1>' +
+      |    '<p class="muted">Pre-armed Serverless Gateway inside api/v5.js · Auto-synced with libariyan_shield.so Hidden Passport</p></div>' +
+      |    '<span class="badge ' + (ready ? 'ok' : 'err') + '">' + (ready ? 'ARMED & READY' : 'SETUP NEEDED') + '</span></div></div>' +
       |    '<div class="card">' +
-      |    '<div class="row"><span>Service</span><strong>ARIYAN_V5_SHIELD</strong></div>' +
-      |    '<div class="row"><span>Config Source</span><strong>' + esc(cfg.configSource) + '</strong></div>' +
-      |    '<div class="row"><span>Master Vault Key</span><strong>' + (cfg.masterKey ? 'READY' : 'MISSING') + '</strong></div>' +
+      |    '<div class="row"><span>Config Mode</span><strong>' + esc(cfg.configSource) + '</strong></div>' +
       |    '<div class="row"><span>Firebase Project</span><strong>' + esc(projectId) + '</strong></div>' +
-      |    '<div class="row"><span>Firestore DB</span><strong>' + esc(dbId) + '</strong></div>' +
-      |    '<div class="row"><span>Min App Version</span><strong>V' + MIN_VERSION_CODE + '</strong></div>' +
+      |    '<div class="row"><span>Firestore Database</span><strong>' + esc(dbId) + '</strong></div>' +
+      |    '<div class="row"><span>Web Write-Back (Service Account)</span><span class="badge ' + (saConfigured ? 'ok' : 'warn') + '">' + (saConfigured ? 'FULL WRITE ENABLED' : 'READ DIAGNOSTICS ONLY') + '</span></div>' +
+      |    '<div class="row"><span>Min Supported App</span><strong>V' + MIN_VERSION_CODE + '</strong></div>' +
       |    '</div>' +
-      |    '<div class="card"><strong>Admin Diagnostics Console</strong>' +
-      |    '<p class="muted">Enter ARIYAN_ADMIN_SECRET to inspect live Firestore vault, global TLS pin status, or lookup a Device/VIP key.</p>' +
-      |    '<input id="sec" type="password" placeholder="ARIYAN_ADMIN_SECRET"/>' +
-      |    '<input id="dev" type="text" placeholder="Optional: Device ID (64-hex) to inspect"/>' +
-      |    '<input id="vip" type="text" placeholder="Optional: VIP Key ID to inspect"/>' +
-      |    '<button id="btn">Verify & Load Live Status</button>' +
-      |    '<pre id="out" style="display:none"></pre></div></div>' +
-      |    '<script>document.getElementById("btn").onclick=async function(){' +
-      |    'const b=this,o=document.getElementById("out");b.disabled=true;o.style.display="block";o.textContent="Checking...";' +
-      |    'try{const r=await fetch("?op=panel-status",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({' +
-      |    'op:"panel-status",adminSecret:document.getElementById("sec").value.trim(),' +
-      |    'deviceId:document.getElementById("dev").value.trim(),vipKeyId:document.getElementById("vip").value.trim()})});' +
-      |    'const j=await r.json();o.textContent=JSON.stringify(j,null,2);}catch(e){o.textContent="Error: "+e.message;}finally{b.disabled=false;}};</script>' +
-      |    '</body></html>';
+      |    '<div id="loginCard" class="card"><h2>Admin Passport Login</h2>' +
+      |    '<p class="muted">Android App Admin Panel → Security থেকে "Copy Web Admin Passport" নিয়ে এখানে পেস্ট করুন।</p>' +
+      |    '<input id="sec" type="password" placeholder="Built-in Admin Passport (ARIYAN_ADMIN_SECRET)"/>' +
+      |    '<button id="loginBtn">Unlock Built-in Web Console</button><pre id="loginErr" class="hide"></pre></div>' +
+      |    '<div id="panelArea" class="hide">' +
+      |    '<div class="card"><div class="hdr"><div class="tabs">' +
+      |    '<button class="tab active" data-t="tStatus">Live Inspector</button>' +
+      |    '<button class="tab" data-t="tKeys">VIP Key Manager</button>' +
+      |    '<button class="tab" data-t="tDevices">Device Shield</button>' +
+      |    '<button class="tab" data-t="tConfig">App & Vault</button>' +
+      |    '</div><button id="logoutBtn" class="tab" style="border-color:rgba(244,63,94,.45);color:#fb7185">Lock</button></div></div>' +
+      |    '<div id="tStatus" class="card tabPane"><h2>Live Firestore & Vault Diagnostics</h2>' +
+      |    '<div class="grid2"><input id="dev" placeholder="Inspect Device ID (64-hex)"/><input id="vip" placeholder="Inspect VIP Key ID"/></div>' +
+      |    '<button id="btnRefresh">Refresh Live Status</button><pre id="outStatus">Loading...</pre></div>' +
+      |    '<div id="tKeys" class="card tabPane hide"><h2>Create / Manage VIP Key (Server Write)</h2>' +
+      |    '<p class="muted">' + (saConfigured ? 'Service Account active: changes sync straight to Firestore v5_vip_keys.' : 'Read-only mode: add FIREBASE_SERVICE_ACCOUNT_JSON in Vercel Env Vars to write directly from browser (Android App writes work without it).') + '</p>' +
+      |    '<div class="grid2"><input id="kId" placeholder="Custom Key (optional e.g. ARIYAN-VIP-77)"/><input id="kDays" type="number" value="7" placeholder="Duration Days (1-365)"/></div>' +
+      |    '<div class="grid2"><input id="kMax" type="number" value="1" placeholder="Max Devices (1-1000)"/><input id="kNote" placeholder="Note (optional)"/></div>' +
+      |    '<button id="btnCreateKey">Create VIP Key</button><pre id="outKeys" class="hide"></pre></div>' +
+      |    '<div id="tDevices" class="card tabPane hide"><h2>Block / Unblock Device Shield</h2>' +
+      |    '<input id="blkId" placeholder="Target Device Shield ID (64-hex)"/><input id="blkReason" placeholder="Block reason (optional)"/>' +
+      |    '<div class="grid2"><button id="btnBlockDev" class="danger">Block Device</button><button id="btnUnblockDev" class="sec">Unblock Device</button></div>' +
+      |    '<pre id="outDevices" class="hide"></pre></div>' +
+      |    '<div id="tConfig" class="card tabPane hide"><h2>Remote Config & Vault Passwords</h2>' +
+      |    '<div class="grid2"><select id="cMaint"><option value="false">Maintenance: OFF</option><option value="true">Maintenance: ON</option></select>' +
+      |    '<select id="cVipOnly"><option value="false">VIP-Only Launch: OFF</option><option value="true">VIP-Only Launch: ON</option></select></div>' +
+      |    '<input id="cAnn" placeholder="Global Announcement Banner"/>' +
+      |    '<input id="cUpd" placeholder="Force Update URL (https://...)"/>' +
+      |    '<button id="btnSaveCfg" class="sec">Save Remote Config</button>' +
+      |    '<hr style="border-color:rgba(148,163,184,.16);margin:14px 0"/>' +
+      |    '<div class="grid2"><input id="vFree" type="password" placeholder="New File 1 (Free) Password"/><input id="vVip" type="password" placeholder="New File 2 (VIP) Password"/></div>' +
+      |    '<button id="btnSaveVault">Seal & Sync Vault Passwords</button><pre id="outCfg" class="hide"></pre></div>' +
+      |    '</div></div>' +
+      |    '<script>(function(){' +
+      |    'const SK="ariyan_v5_admin_sec";' +
+      |    'const $=id=>document.getElementById(id);' +
+      |    'function show(el,val){el.classList.remove("hide");el.textContent=typeof val==="string"?val:JSON.stringify(val,null,2);}' +
+      |    'async function callOp(op,payload){' +
+      |    'const sec=(sessionStorage.getItem(SK)||$("sec").value||"").trim();' +
+      |    'const r=await fetch("?op="+encodeURIComponent(op),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(Object.assign({op,adminSecret:sec},payload||{}))});' +
+      |    'const j=await r.json();if(!r.ok||!j.ok)throw new Error(j.error||("HTTP "+r.status));return j;}' +
+      |    'async function refreshStatus(){show($("outStatus"),"Checking...");try{const j=await callOp("panel-status",{deviceId:$("dev").value.trim(),vipKeyId:$("vip").value.trim()});' +
+      |    'if(j.globalConfig){$("cMaint").value=String(Boolean(j.globalConfig.maintenanceMode));$("cVipOnly").value=String(Boolean(j.globalConfig.vipOnlyLaunch));' +
+      |    'if(j.globalConfig.announcement)$("cAnn").value=j.globalConfig.announcement;if(j.globalConfig.forceUpdateUrl)$("cUpd").value=j.globalConfig.forceUpdateUrl;}' +
+      |    'show($("outStatus"),j);$("loginCard").classList.add("hide");$("panelArea").classList.remove("hide");}catch(e){show($("loginErr"),"Login Failed: "+e.message);$("panelArea").classList.add("hide");$("loginCard").classList.remove("hide");}}' +
+      |    '$("loginBtn").onclick=async function(){const v=$("sec").value.trim();if(!v)return show($("loginErr"),"Passport required");sessionStorage.setItem(SK,v);await refreshStatus();};' +
+      |    '$("logoutBtn").onclick=function(){sessionStorage.removeItem(SK);location.reload();};' +
+      |    '$("btnRefresh").onclick=refreshStatus;' +
+      |    'document.querySelectorAll(".tab[data-t]").forEach(btn=>{btn.onclick=function(){' +
+      |    'document.querySelectorAll(".tab[data-t]").forEach(b=>b.classList.remove("active"));btn.classList.add("active");' +
+      |    'document.querySelectorAll(".tabPane").forEach(p=>p.classList.add("hide"));$(btn.getAttribute("data-t")).classList.remove("hide");};});' +
+      |    'async function runAct(action,data,outId){show($(outId),"Working...");try{const r=await callOp("panel-action",{action,data});show($(outId),r);}catch(e){show($(outId),"Error: "+e.message);}}' +
+      |    '$("btnCreateKey").onclick=()=>runAct("create-vip-key",{keyId:$("kId").value.trim(),durationDays:Number($("kDays").value||7),maxUsers:Number($("kMax").value||1),note:$("kNote").value.trim()},"outKeys");' +
+      |    '$("btnBlockDev").onclick=()=>runAct("block-device",{deviceId:$("blkId").value.trim(),blocked:true,reason:$("blkReason").value.trim()},"outDevices");' +
+      |    '$("btnUnblockDev").onclick=()=>runAct("block-device",{deviceId:$("blkId").value.trim(),blocked:false,reason:""},"outDevices");' +
+      |    '$("btnSaveCfg").onclick=()=>runAct("update-config",{maintenanceMode:$("cMaint").value==="true",vipOnlyLaunch:$("cVipOnly").value==="true",announcement:$("cAnn").value.trim(),forceUpdateUrl:$("cUpd").value.trim()},"outCfg");' +
+      |    '$("btnSaveVault").onclick=()=>runAct("seal-passwords",{freePass:$("vFree").value.trim(),vipPass:$("vVip").value.trim()},"outCfg");' +
+      |    'if(sessionStorage.getItem(SK)){refreshStatus();}' +
+      |    '})();</script></body></html>';
       |}
       |
       |module.exports = async function handler(req, res) {
@@ -400,6 +494,7 @@ object VercelApiGenerator {
       |      minVersionCode: MIN_VERSION_CODE,
       |      secretsConfigured: Boolean(hmacSecret && requestPass && adminSecret && masterKey),
       |      masterKeyReady: Boolean(masterKey),
+      |      serviceAccountWriteReady: Boolean((process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '').trim()),
       |      configSource,
       |      projectId: (process.env.FIRESTORE_PROJECT_ID || DEFAULT_PROJECT_ID).trim(),
       |      dbId: (process.env.FIRESTORE_DB_ID || DEFAULT_DB_ID || '(default)').trim(),
@@ -433,7 +528,7 @@ object VercelApiGenerator {
       |  if (op === 'panel-status') {
       |    const suppliedAdmin = String(body.adminSecret || '').trim();
       |    if (!safeEqual(sha256Hex('ARIYAN_V5_ADMIN|' + suppliedAdmin), sha256Hex('ARIYAN_V5_ADMIN|' + adminSecret))) {
-      |      return res.status(403).json({ ok: false, error: 'Admin secret mismatch' });
+      |      return res.status(403).json({ ok: false, error: 'Admin passport mismatch' });
       |    }
       |    const globalDoc = await fetchFirestoreDoc('v5_app_config', 'global').catch(() => null);
       |    const vaultDoc = await fetchFirestoreDoc('v5_vercel_vault', 'secrets').catch(() => null);
@@ -458,6 +553,7 @@ object VercelApiGenerator {
       |    return res.status(200).json({
       |      ok: true,
       |      configSource,
+      |      serviceAccountWriteReady: Boolean((process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '').trim()),
       |      minVersionCode: MIN_VERSION_CODE,
       |      globalConfig: globalDoc ? {
       |        vercelApiUrl: globalDoc.vercelApiUrl || '',
@@ -465,6 +561,9 @@ object VercelApiGenerator {
       |        freeVaultVersion: Number(globalDoc.freeVaultVersion || 0),
       |        vipVaultVersion: Number(globalDoc.vipVaultVersion || 0),
       |        maintenanceMode: Boolean(globalDoc.maintenanceMode),
+      |        vipOnlyLaunch: Boolean(globalDoc.vipOnlyLaunch),
+      |        announcement: globalDoc.announcement || '',
+      |        forceUpdateUrl: globalDoc.forceUpdateUrl || '',
       |      } : null,
       |      vercelVault: {
       |        sealedPresent: Boolean(vaultDoc && vaultDoc.sealedVaultBlob),
@@ -485,6 +584,80 @@ object VercelApiGenerator {
       |      } : null,
       |      ts: Date.now(),
       |    });
+      |  }
+      |
+      |  if (op === 'panel-action') {
+      |    const suppliedAdmin = String(body.adminSecret || '').trim();
+      |    if (!safeEqual(sha256Hex('ARIYAN_V5_ADMIN|' + suppliedAdmin), sha256Hex('ARIYAN_V5_ADMIN|' + adminSecret))) {
+      |      return res.status(403).json({ ok: false, error: 'Admin passport mismatch' });
+      |    }
+      |    const action = String(body.action || '').trim();
+      |    const data = (body.data && typeof body.data === 'object') ? body.data : {};
+      |    try {
+      |      if (action === 'create-vip-key') {
+      |        const days = Math.min(Math.max(Number(data.durationDays || 7), 1), 365);
+      |        const maxUsers = Math.min(Math.max(Number(data.maxUsers || 1), 1), 1000);
+      |        const rawKey = String(data.keyId || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
+      |        const keyId = rawKey || ('ARIYAN-' + crypto.randomBytes(4).toString('hex').toUpperCase());
+      |        const nowDate = new Date();
+      |        await patchFirestoreDoc(['v5_vip_keys', keyId], {
+      |          active: true,
+      |          deleted: false,
+      |          durationDays: days,
+      |          durationHours: days * 24,
+      |          maxUsers,
+      |          usedCount: 0,
+      |          used: false,
+      |          note: String(data.note || '').slice(0, 120),
+      |          createdAt: nowDate,
+      |          updatedAt: nowDate,
+      |        });
+      |        return res.status(200).json({ ok: true, action, keyId, days, maxUsers });
+      |      }
+      |      if (action === 'block-device') {
+      |        const devId = String(data.deviceId || '').trim().toLowerCase();
+      |        if (!/^[a-f0-9]{64}$/.test(devId)) {
+      |          return res.status(400).json({ ok: false, error: 'Valid 64-hex Device ID required' });
+      |        }
+      |        const blocked = Boolean(data.blocked);
+      |        const nowDate = new Date();
+      |        await patchFirestoreDoc(['v5_blocked_devices', devId], {
+      |          deviceId: devId,
+      |          deviceName: 'Web-Admin-Managed',
+      |          blocked,
+      |          source: 'ADMIN',
+      |          reason: blocked ? String(data.reason || 'Blocked from Web Admin Console').slice(0, 180) : '',
+      |          blockedAt: nowDate,
+      |          updatedAt: nowDate,
+      |        }, ['deviceId', 'deviceName', 'blocked', 'source', 'reason', 'blockedAt', 'updatedAt']);
+      |        return res.status(200).json({ ok: true, action, deviceId: devId, blocked });
+      |      }
+      |      if (action === 'update-config') {
+      |        await patchFirestoreDoc(['v5_app_config', 'global'], {
+      |          maintenanceMode: Boolean(data.maintenanceMode),
+      |          vipOnlyLaunch: Boolean(data.vipOnlyLaunch),
+      |          announcement: String(data.announcement || '').slice(0, 280),
+      |          forceUpdateUrl: String(data.forceUpdateUrl || '').slice(0, 480),
+      |          updatedAt: new Date(),
+      |        }, ['maintenanceMode', 'vipOnlyLaunch', 'announcement', 'forceUpdateUrl', 'updatedAt']);
+      |        return res.status(200).json({ ok: true, action, saved: true });
+      |      }
+      |      if (action === 'seal-passwords') {
+      |        const freePass = String(data.freePass || '').trim();
+      |        const vipPass = String(data.vipPass || '').trim();
+      |        if (!freePass || !vipPass) {
+      |          return res.status(400).json({ ok: false, error: 'Both Free and VIP passwords required' });
+      |        }
+      |        const ver = Date.now();
+      |        const sealed = sealWithMaster(masterKey, { freePass, vipPass, vaultVersion: ver });
+      |        const okSave = await saveVercelVaultToFirestore(sealed, ver);
+      |        if (!okSave) throw new Error('FIREBASE_SERVICE_ACCOUNT_JSON required to save vault');
+      |        return res.status(200).json({ ok: true, action, vaultVersion: ver });
+      |      }
+      |      return res.status(400).json({ ok: false, error: 'Unknown panel action' });
+      |    } catch (err) {
+      |      return res.status(400).json({ ok: false, error: err.message || 'Action failed' });
+      |    }
       |  }
       |
       |  const versionCode = Number(req.headers['x-ariyan-version'] || body.versionCode || 0);

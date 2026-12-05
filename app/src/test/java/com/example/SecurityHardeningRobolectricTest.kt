@@ -266,6 +266,8 @@ class SecurityHardeningRobolectricTest {
     assertTrue(js.contains("resolveRuntimeConfig"))
     assertTrue(js.contains("renderBuiltInAdminHtml"))
     assertTrue(js.contains("op === 'panel-status'"))
+    assertTrue(js.contains("op === 'panel-action'"))
+    assertTrue(js.contains("patchFirestoreDoc"))
     assertTrue(js.contains("demo-project"))
     assertTrue(js.contains("custom-db"))
     // Secrets are XOR-masked rather than emitted as raw plaintext strings
@@ -288,6 +290,29 @@ class SecurityHardeningRobolectricTest {
     assertTrue(env.contains("ARIYAN_HMAC_SECRET=hmac1234"))
     assertTrue(env.contains("ARIYAN_VAULT_MASTER_KEY=masterkey"))
     assertTrue(env.contains("FIRESTORE_DB_ID=custom-db"))
+  }
+
+  @Test
+  fun `builtin gateway passport derives identical credentials deterministically per firebase project`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val first = RuntimeVault.resolveBuiltinGatewaySecrets(
+      context = context,
+      firebaseProjectId = "gen-lang-client-0984154906",
+      firestoreDbId = "ai-studio-db",
+      adminEmail = "mdrajababof234@gmail.com",
+    )
+    val second = RuntimeVault.resolveBuiltinGatewaySecrets(
+      context = context,
+      firebaseProjectId = "gen-lang-client-0984154906",
+      firestoreDbId = "ai-studio-db",
+      adminEmail = "mdrajababof234@gmail.com",
+    )
+    assertNotNull(first)
+    assertEquals(first, second)
+    assertEquals(64, first!!.hmacSecret.length)
+    assertEquals(64, first.masterKey.length)
+    assertEquals(24, first.requestPass.length)
+    assertEquals(26, first.adminSecret.length)
   }
 
   @Test
