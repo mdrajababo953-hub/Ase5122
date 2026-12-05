@@ -226,6 +226,9 @@ class SecurityHardeningRobolectricTest {
     )
     assertEquals("", VercelApiClient.normalizeVercelEndpoint("https://localhost/api/v5"))
     assertEquals("", VercelApiClient.normalizeVercelEndpoint("https://192.168.1.50/api/v5"))
+    assertEquals("", VercelApiClient.normalizeVercelEndpoint("https://172.16.0.1/api/v5"))
+    assertEquals("", VercelApiClient.normalizeVercelEndpoint("https://169.254.169.254/api/v5"))
+    assertEquals("", VercelApiClient.normalizeVercelEndpoint("https://[::1]/api/v5"))
 
     val hmac = VercelApiGenerator.generateHexSecret(32)
     val nonce = VercelApiClient.generateNonceHex(16)

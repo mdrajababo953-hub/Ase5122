@@ -1227,6 +1227,46 @@ test("V5 Password-Admin can save Vercel Gateway config, pins, secrets, and Verce
   });
   await assertSucceeds(b4.commit());
 
+  // Mirror saveAdminRuntimeVaultPasswords step 8: update active VIP keys with new vipSlotToken + vipVaultVersion
+  const opIdCreateKey = randomHex64();
+  const bKeyCreate = client.batch();
+  bKeyCreate.set(client.collection("v5_admin_ops").doc(opIdCreateKey), {
+    opId: opIdCreateKey,
+    sessionId,
+    action: "CREATE_KEY",
+    createdAt: evenLater,
+  });
+  bKeyCreate.set(client.collection("v5_vip_keys").doc("KEY-ROTATE-1"), {
+    active: true,
+    deleted: false,
+    durationDays: 7,
+    maxUsers: 1,
+    usedCount: 0,
+    used: false,
+    vipSlotToken: vipSlotToken,
+    vipVaultVersion: 1,
+    lastOpId: opIdCreateKey,
+    createdAt: evenLater,
+    updatedAt: evenLater,
+  });
+  await assertSucceeds(bKeyCreate.commit());
+
+  const opIdKeyRotate = randomHex64();
+  const bKeyRotate = client.batch();
+  bKeyRotate.set(client.collection("v5_admin_ops").doc(opIdKeyRotate), {
+    opId: opIdKeyRotate,
+    sessionId,
+    action: "UPDATE_RUNTIME_VAULT",
+    createdAt: evenLater,
+  });
+  bKeyRotate.update(client.collection("v5_vip_keys").doc("KEY-ROTATE-1"), {
+    vipSlotToken: vipSlotToken2,
+    vipVaultVersion: 2,
+    lastOpId: opIdKeyRotate,
+    updatedAt: evenLater,
+  });
+  await assertSucceeds(bKeyRotate.commit());
+
   // Non-HTTPS vercelApiUrl must fail
   const opIdBad = randomHex64();
   const bBad = client.batch();

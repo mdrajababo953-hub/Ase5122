@@ -1,7 +1,6 @@
 package com.example.network
 
 import android.util.Base64
-import java.net.InetAddress
 import java.net.URI
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -11,6 +10,8 @@ import javax.crypto.Cipher
 import javax.crypto.Mac
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import okhttp3.CertificatePinner
 import okhttp3.ConnectionSpec
 import okhttp3.MediaType.Companion.toMediaType
@@ -79,16 +80,23 @@ object VercelApiClient {
   }
 
   private fun isDisallowedHost(host: String): Boolean {
-    if (host == "localhost" || host.endsWith(".local") || host.endsWith(".internal")) return true
-    if (host == "127.0.0.1" || host == "0.0.0.0" || host.startsWith("10.") || host.startsWith("192.168.")) {
+    val clean = host.removePrefix("[").removeSuffix("]").lowercase()
+    if (clean == "localhost" || clean.endsWith(".local") || clean.endsWith(".internal") || clean.endsWith(".localhost")) {
       return true
     }
-    return try {
-      val addr = InetAddress.getByName(host)
-      addr.isLoopbackAddress || addr.isSiteLocalAddress || addr.isLinkLocalAddress
-    } catch (_: Throwable) {
-      false
+    if (clean == "::1" || clean.startsWith("fe80:") || clean.startsWith("fc") || clean.startsWith("fd")) {
+      return true
     }
+    val ipv4 = Regex("""^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$""").matchEntire(clean)
+    if (ipv4 != null) {
+      val a = ipv4.groupValues[1].toIntOrNull() ?: return true
+      val b = ipv4.groupValues[2].toIntOrNull() ?: return true
+      if (a == 0 || a == 10 || a == 127) return true
+      if (a == 169 && b == 254) return true
+      if (a == 172 && b in 16..31) return true
+      if (a == 192 && b == 168) return true
+    }
+    return false
   }
 
   fun extractHost(endpointUrl: String): String {
@@ -218,18 +226,18 @@ object VercelApiClient {
     }
   }
 
-  fun verifyAndPinEndpoint(
+  suspend fun verifyAndPinEndpoint(
     rawUrl: String,
     hmacSecret: String,
     adminSecret: String,
     requestPass: String,
-  ): VercelVerifyResult {
+  ): VercelVerifyResult = withContext(Dispatchers.IO) {
     val endpoint = normalizeVercelEndpoint(rawUrl)
     if (endpoint.isBlank()) {
-      return VercelVerifyResult(ok = false, message = "সঠিক Vercel HTTPS URL দিন।")
+      return@withContext VercelVerifyResult(ok = false, message = "সঠিক Vercel HTTPS URL দিন।")
     }
     if (hmacSecret.trim().length < 16 || adminSecret.trim().length < 12) {
-      return VercelVerifyResult(
+      return@withContext VercelVerifyResult(
         ok = false,
         message = "HMAC Secret (১৬+ অক্ষর) এবং Admin Secret (১২+ অক্ষর) আগে দিন।",
       )
@@ -265,7 +273,7 @@ object VercelApiClient {
       .post(bodyJson.toRequestBody(JSON_MEDIA_TYPE))
       .build()
 
-    return try {
+    try {
       client.newCall(request).execute().use { resp ->
         val pinsCsv = extractPinsCsv(resp.handshake?.peerCertificates.orEmpty())
         val rawBody = resp.body?.string().orEmpty()
@@ -289,7 +297,7 @@ object VercelApiClient {
             else ->
               rawErr.ifBlank { "Vercel server error (HTTP ${resp.code})" }
           }
-          return VercelVerifyResult(ok = false, message = errMsg)
+          return@withContext VercelVerifyResult(ok = false, message = errMsg)
         }
         val okFlag = json.optBoolean("ok", false)
         val echoNonce = json.optString("nonce")
@@ -302,25 +310,25 @@ object VercelApiClient {
           "V5_VERIFY_RESP|$serverTs|$echoNonce|$masterReady|$reqPassOk",
         )
         if (!okFlag || echoNonce != nonce || !constantTimeEquals(respSig, expectedRespSig)) {
-          return VercelVerifyResult(
+          return@withContext VercelVerifyResult(
             ok = false,
             message = "Vercel response signature বা Hidden Passport HMAC মেলেনি। নতুন api/v5.js ডিপ্লয় করে আবার চেষ্টা করুন।",
           )
         }
         if (!masterReady) {
-          return VercelVerifyResult(
+          return@withContext VercelVerifyResult(
             ok = false,
             message = "Vercel এ ARIYAN_VAULT_MASTER_KEY পরিবেশ ভ্যারিয়েবল সেট করা নেই।",
           )
         }
         if (!reqPassOk) {
-          return VercelVerifyResult(
+          return@withContext VercelVerifyResult(
             ok = false,
             message = "Vercel এ ARIYAN_REQUEST_PASS অ্যাপের Request Password এর সাথে মেলেনি।",
           )
         }
         if (pinsCsv.isBlank()) {
-          return VercelVerifyResult(
+          return@withContext VercelVerifyResult(
             ok = false,
             message = "TLS certificate pin সংগ্রহ করা যায়নি।",
           )
@@ -335,14 +343,15 @@ object VercelApiClient {
         )
       }
     } catch (t: Throwable) {
+      val detail = t.message?.takeIf { it.isNotBlank() }?.take(120) ?: t.javaClass.simpleName
       VercelVerifyResult(
         ok = false,
-        message = t.message?.take(120) ?: "Vercel সার্ভারের সাথে সংযোগ ব্যর্থ হয়েছে।",
+        message = "Vercel সার্ভারের সাথে সংযোগ ব্যর্থ ($detail)।",
       )
     }
   }
 
-  fun sealVaultViaVercel(
+  suspend fun sealVaultViaVercel(
     rawUrl: String,
     certPinsCsv: String,
     hmacSecret: String,
@@ -350,15 +359,15 @@ object VercelApiClient {
     freePass: String,
     vipPass: String,
     vaultVersion: Long,
-  ): VercelSealResult {
+  ): VercelSealResult = withContext(Dispatchers.IO) {
     val endpoint = normalizeVercelEndpoint(rawUrl)
     if (endpoint.isBlank()) {
-      return VercelSealResult(ok = false, message = "Vercel URL সেট করা নেই।")
+      return@withContext VercelSealResult(ok = false, message = "Vercel URL সেট করা নেই।")
     }
     val cleanHmac = hmacSecret.trim()
     val cleanAdmin = adminSecret.trim()
     if (cleanHmac.length < 16 || cleanAdmin.length < 12) {
-      return VercelSealResult(ok = false, message = "HMAC Secret বা Admin Secret সঠিক নয়।")
+      return@withContext VercelSealResult(ok = false, message = "HMAC Secret বা Admin Secret সঠিক নয়।")
     }
     val host = extractHost(endpoint)
     val ts = System.currentTimeMillis()
@@ -404,13 +413,13 @@ object VercelApiClient {
       .post(bodyJson.toRequestBody(JSON_MEDIA_TYPE))
       .build()
 
-    return try {
+    try {
       client.newCall(request).execute().use { resp ->
         val rawBody = resp.body?.string().orEmpty()
         val json = runCatching { JSONObject(rawBody) }.getOrNull()
         if (!resp.isSuccessful || json == null) {
           val err = json?.optString("error")?.takeIf { it.isNotBlank() } ?: "Seal failed (${resp.code})"
-          return VercelSealResult(ok = false, message = err)
+          return@withContext VercelSealResult(ok = false, message = err)
         }
         val okFlag = json.optBoolean("ok", false)
         val echoNonce = json.optString("nonce")
@@ -423,7 +432,7 @@ object VercelApiClient {
           "V5_SEAL_RESP|$echoNonce|$respVersion|${sha256Hex(sealedBlob)}",
         )
         if (!okFlag || echoNonce != nonce || sealedBlob.isBlank() || !constantTimeEquals(respSig, expectedSig)) {
-          return VercelSealResult(ok = false, message = "Vercel vault seal signature যাচাই ব্যর্থ।")
+          return@withContext VercelSealResult(ok = false, message = "Vercel vault seal signature যাচাই ব্যর্থ।")
         }
         VercelSealResult(
           ok = true,
@@ -434,11 +443,12 @@ object VercelApiClient {
         )
       }
     } catch (t: Throwable) {
-      VercelSealResult(ok = false, message = t.message?.take(120) ?: "Vercel seal ত্রুটি।")
+      val detail = t.message?.takeIf { it.isNotBlank() }?.take(120) ?: t.javaClass.simpleName
+      VercelSealResult(ok = false, message = "Vercel seal ত্রুটি ($detail)।")
     }
   }
 
-  fun requestRuntimeUnlock(
+  suspend fun requestRuntimeUnlock(
     rawUrl: String,
     certPinsCsv: String,
     hmacSecret: String,
@@ -450,19 +460,19 @@ object VercelApiClient {
     apkCertSha256: String,
     integrityToken: String,
     sealedVaultBlob: String,
-  ): VercelUnlockResult {
+  ): VercelUnlockResult = withContext(Dispatchers.IO) {
     val endpoint = normalizeVercelEndpoint(rawUrl)
     if (endpoint.isBlank()) {
-      return VercelUnlockResult(ok = false, errorCode = "NO_ENDPOINT", message = "Vercel API endpoint নেই।")
+      return@withContext VercelUnlockResult(ok = false, errorCode = "NO_ENDPOINT", message = "Vercel API endpoint নেই।")
     }
     val pins = parsePinsList(certPinsCsv)
     if (pins.isEmpty()) {
-      return VercelUnlockResult(ok = false, errorCode = "NO_PIN", message = "Vercel TLS pin যাচাইকৃত নয়।")
+      return@withContext VercelUnlockResult(ok = false, errorCode = "NO_PIN", message = "Vercel TLS pin যাচাইকৃত নয়।")
     }
     val cleanHmac = hmacSecret.trim()
     val cleanReqPass = requestPass.trim()
     if (cleanHmac.length < 16 || cleanReqPass.isEmpty()) {
-      return VercelUnlockResult(ok = false, errorCode = "NO_CRED", message = "API Request credentials অনুপস্থিত।")
+      return@withContext VercelUnlockResult(ok = false, errorCode = "NO_CRED", message = "API Request credentials অনুপস্থিত।")
     }
 
     val host = extractHost(endpoint)
@@ -501,15 +511,15 @@ object VercelApiClient {
       .post(bodyJson.toRequestBody(JSON_MEDIA_TYPE))
       .build()
 
-    return try {
+    try {
       client.newCall(request).execute().use { resp ->
         val rawBody = resp.body?.string().orEmpty()
         val json = runCatching { JSONObject(rawBody) }.getOrNull()
-          ?: return VercelUnlockResult(ok = false, errorCode = "BAD_JSON", message = "অবৈধ সার্ভার রেসপন্স।")
+          ?: return@withContext VercelUnlockResult(ok = false, errorCode = "BAD_JSON", message = "অবৈধ সার্ভার রেসপন্স।")
 
         val blocked = json.optBoolean("blocked", false)
         if (blocked) {
-          return VercelUnlockResult(
+          return@withContext VercelUnlockResult(
             ok = false,
             errorCode = "DEVICE_BLOCKED",
             message = json.optString("error", "Device blocked by server."),
@@ -517,7 +527,7 @@ object VercelApiClient {
           )
         }
         if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
-          return VercelUnlockResult(
+          return@withContext VercelUnlockResult(
             ok = false,
             errorCode = json.optString("code", "HTTP_${resp.code}"),
             message = json.optString("error", "Unlock denied (${resp.code})"),
@@ -536,7 +546,7 @@ object VercelApiClient {
           "V5_UNLOCK_RESP|$serverTs|$echoNonce|$deviceId|$cleanMode|$ivB64|$ctB64|$tagB64",
         )
         if (echoNonce != nonce || !constantTimeEquals(respSig, expectedSig)) {
-          return VercelUnlockResult(
+          return@withContext VercelUnlockResult(
             ok = false,
             errorCode = "SIG_MISMATCH",
             message = "সার্ভার স্বাক্ষর মেলেনি!",
@@ -554,7 +564,7 @@ object VercelApiClient {
         ephKey.fill(0)
 
         if (plain.isNullOrEmpty()) {
-          return VercelUnlockResult(
+          return@withContext VercelUnlockResult(
             ok = false,
             errorCode = "DECRYPT_FAIL",
             message = "পাসওয়ার্ড ডিক্রিপ্ট ব্যর্থ।",
@@ -563,10 +573,11 @@ object VercelApiClient {
         VercelUnlockResult(ok = true, secret = plain)
       }
     } catch (t: Throwable) {
+      val detail = t.message?.takeIf { it.isNotBlank() }?.take(120) ?: t.javaClass.simpleName
       VercelUnlockResult(
         ok = false,
         errorCode = "NETWORK_FAIL",
-        message = t.message?.take(120) ?: "Vercel সার্ভারের সাথে সংযোগ ব্যর্থ।",
+        message = "Vercel সার্ভারের সাথে সংযোগ ব্যর্থ ($detail)।",
       )
     }
   }
