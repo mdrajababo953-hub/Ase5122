@@ -1186,26 +1186,60 @@ class PyRunnerViewModel(
     vercelVerifyOkFlow.value = null
   }
 
+  fun saveVercelSetupDraft(
+    rawUrl: String,
+    hmacSecret: String,
+    requestPass: String,
+    adminSecret: String,
+    masterKey: String,
+  ) {
+    if (!vipStateFlow.value.isAdmin) return
+    val current = vercelAdminSecretsFlow.value
+    val updated = current.copy(
+      endpointUrl = rawUrl.trim(),
+      hmacSecret = hmacSecret.trim(),
+      requestPass = requestPass.trim(),
+      adminSecret = adminSecret.trim(),
+      masterKey = masterKey.trim(),
+    )
+    vercelAdminSecretsFlow.value = updated
+    repo.saveAdminVercelDraft(updated)
+  }
+
   fun verifyAndPinVercelEndpoint(
     rawUrl: String,
     hmacSecret: String,
     requestPass: String,
     adminSecret: String,
+    masterKey: String = "",
   ) {
     if (!IntegrityGuard.verifyOrExit(app)) return
     if (!vipStateFlow.value.isAdmin) return
     if (vercelVerifyInProgressFlow.value) return
     vercelVerifyInProgressFlow.value = true
-    vercelVerifyMessageFlow.value = null
     vercelVerifyOkFlow.value = null
+    vercelVerifyMessageFlow.value = "1/3 · Vercel API, Secrets ও TLS Certificate যাচাই হচ্ছে…"
 
     viewModelScope.launch {
+      val cleanUrl = rawUrl.trim()
       val cleanHmac = hmacSecret.trim()
       val cleanReqPass = requestPass.trim()
       val cleanAdmin = adminSecret.trim()
+      val cleanMaster = masterKey.trim().ifBlank { vercelAdminSecretsFlow.value.masterKey }
+
+      repo.saveAdminVercelDraft(
+        vercelAdminSecretsFlow.value.copy(
+          endpointUrl = cleanUrl,
+          hmacSecret = cleanHmac,
+          requestPass = cleanReqPass,
+          adminSecret = cleanAdmin,
+          masterKey = cleanMaster,
+        ),
+      )
+
       val res = withContext(Dispatchers.IO) {
         VercelApiClient.verifyAndPinEndpoint(
-          rawUrl = rawUrl,
+          rawUrl = cleanUrl,
           hmacSecret = cleanHmac,
           adminSecret = cleanAdmin,
           requestPass = cleanReqPass,
@@ -1217,6 +1251,8 @@ class PyRunnerViewModel(
         vercelVerifyMessageFlow.value = res.message
         return@launch
       }
+
+      vercelVerifyMessageFlow.value = "2/3 · Firebase ও সব V5 অ্যাপে API এবং TLS Pin সেটআপ হচ্ছে…"
       val saveRes = repo.saveVerifiedVercelConfig(
         normalizedUrl = res.normalizedUrl,
         certPinsCsv = res.certPinsCsv,
@@ -1225,22 +1261,64 @@ class PyRunnerViewModel(
         adminSecret = cleanAdmin,
         currentConfig = globalConfigFlow.value,
       )
-      vercelVerifyInProgressFlow.value = false
-      saveRes.onSuccess { updatedCfg ->
-        globalConfigFlow.value = updatedCfg
-        vercelAdminSecretsFlow.value = VercelAdminSecrets(
-          endpointUrl = updatedCfg.vercelApiUrl,
-          certPinsCsv = updatedCfg.vercelCertPins,
-          hmacSecret = updatedCfg.vercelHmacKey,
-          requestPass = updatedCfg.vercelRequestPass,
-          adminSecret = cleanAdmin,
-        )
-        vercelVerifyOkFlow.value = true
-        vercelVerifyMessageFlow.value = "${res.message} (SPKI TLS Pinned)"
-        adminNoticeFlow.value = "Vercel V5 API verified & TLS pinned across all V5 apps!"
-      }.onFailure { err ->
+      if (saveRes.isFailure) {
+        vercelVerifyInProgressFlow.value = false
         vercelVerifyOkFlow.value = false
-        vercelVerifyMessageFlow.value = err.localizedMessage ?: "Failed to save Vercel config to Firebase."
+        vercelVerifyMessageFlow.value = saveRes.exceptionOrNull()?.localizedMessage
+          ?: "Failed to save Vercel config to Firebase."
+        return@launch
+      }
+
+      val updatedCfg = saveRes.getOrThrow()
+      globalConfigFlow.value = updatedCfg
+      val savedSecrets = VercelAdminSecrets(
+        endpointUrl = updatedCfg.vercelApiUrl,
+        certPinsCsv = updatedCfg.vercelCertPins,
+        hmacSecret = updatedCfg.vercelHmacKey,
+        requestPass = updatedCfg.vercelRequestPass,
+        adminSecret = cleanAdmin,
+        masterKey = cleanMaster,
+      )
+      vercelAdminSecretsFlow.value = savedSecrets
+      repo.saveAdminVercelDraft(savedSecrets)
+
+      // Stage 3: Automatically seal & sync Free/VIP archive vault passwords through the new Vercel API
+      val vault = vaultSecretsStatusFlow.value
+      var vaultAutoSealed = false
+      var vaultWarning = ""
+      if (vault.freePassword.isNotBlank() && vault.vipPassword.isNotBlank()) {
+        vercelVerifyMessageFlow.value = "3/3 · Free ও VIP Vault পাসওয়ার্ড Vercel API-তে অটো-সেটআপ হচ্ছে…"
+        val sealRes = repo.saveAdminRuntimeVaultPasswords(
+          freePassword = vault.freePassword,
+          vipPassword = vault.vipPassword,
+          currentConfig = updatedCfg,
+          vercelAdminSecret = cleanAdmin,
+        )
+        sealRes.onSuccess { newStatus ->
+          vaultSecretsStatusFlow.value = newStatus
+          vaultAutoSealed = newStatus.sealedByVercel
+          repo.fetchGlobalConfigOnce(force = true).let { refreshed ->
+            globalConfigFlow.value = refreshed
+          }
+        }.onFailure { err ->
+          vaultWarning = err.localizedMessage ?: "Vault auto-seal warning"
+        }
+      }
+
+      vercelVerifyInProgressFlow.value = false
+      if (vaultWarning.isNotBlank()) {
+        vercelVerifyOkFlow.value = true
+        vercelVerifyMessageFlow.value =
+          "API & TLS Pin সেটআপ সম্পন্ন হয়েছে! (Vault sync সতর্কতা: $vaultWarning)"
+        adminNoticeFlow.value = "Vercel V5 API & TLS Pin configured (check Vault password sync)."
+      } else {
+        vercelVerifyOkFlow.value = true
+        vercelVerifyMessageFlow.value = if (vaultAutoSealed) {
+          "সম্পূর্ণ সেটআপ সম্পন্ন! Vercel API, Built-in Web Admin Panel, TLS Pin ও Free/VIP Vault সংযুক্ত হয়েছে।"
+        } else {
+          "ভেরিফাই ও TLS Pin সফল! নিচ থেকে Free/VIP পাসওয়ার্ড সেভ করলে অটো Vercel Vault-এ যুক্ত হবে।"
+        }
+        adminNoticeFlow.value = "Vercel V5 API verified, configured & TLS pinned across all V5 apps!"
       }
     }
   }
@@ -1839,6 +1917,7 @@ class PyRunnerViewModel(
     clearAdminLists()
     clearAdminPasswordChangeMessages()
     vipStateFlow.update { it.copy(isAdmin = false, isGoogleAdmin = false, adminEmail = "") }
+    repo.clearAdminVercelDraft()
     viewModelScope.launch {
       repo.signOutOnlineAdminSession()
     }

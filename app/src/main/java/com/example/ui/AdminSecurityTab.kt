@@ -90,7 +90,8 @@ internal fun AdminSecurityTab(
   onClearPasswordMessages: () -> Unit,
   onChangeOnlinePassword: (currentPassword: String, newPassword: String, confirmPassword: String) -> Unit,
   onSaveVaultPasswords: (freePassword: String, vipPassword: String, vercelAdminSecret: String) -> Unit,
-  onVerifyVercelEndpoint: (rawUrl: String, hmacSecret: String, requestPass: String, adminSecret: String) -> Unit,
+  onVerifyVercelEndpoint: (rawUrl: String, hmacSecret: String, requestPass: String, adminSecret: String, masterKey: String) -> Unit,
+  onSaveVercelDraft: (rawUrl: String, hmacSecret: String, requestPass: String, adminSecret: String, masterKey: String) -> Unit,
   onClearVercelVerifyMessages: () -> Unit,
   onPinCurrentApkSignature: () -> Unit,
   onClearPinnedSignatures: () -> Unit,
@@ -132,7 +133,9 @@ internal fun AdminSecurityTab(
     )
   }
   var vercelMasterKeyInput by remember {
-    mutableStateOf(VercelApiGenerator.generateHexSecret(32))
+    mutableStateOf(
+      vercelAdminSecrets.masterKey.ifBlank { VercelApiGenerator.generateHexSecret(32) },
+    )
   }
   var showVercelSecrets by remember { mutableStateOf(false) }
 
@@ -144,17 +147,40 @@ internal fun AdminSecurityTab(
   }
   val isVercelVerified = globalConfig.vercelApiUrl.isNotBlank() && globalConfig.vercelCertPins.isNotBlank()
 
+  val persistDraft = {
+    onSaveVercelDraft(
+      vercelUrlInput,
+      vercelHmacInput,
+      vercelReqPassInput,
+      vercelAdminSecretInput,
+      vercelMasterKeyInput,
+    )
+  }
+
+  val buildSelfContainedV5Js = {
+    persistDraft()
+    VercelApiGenerator.generateApiHandlerJs(
+      firestoreProjectId = firebaseProjectId,
+      firestoreDatabaseId = firestoreDbId,
+      hmacSecret = vercelHmacInput,
+      requestPass = vercelReqPassInput,
+      adminSecret = vercelAdminSecretInput,
+      masterKey = vercelMasterKeyInput,
+      allowedCertSha256 = globalConfig.pinnedCertHashes,
+    )
+  }
+
   val vercelJsExportLauncher = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.CreateDocument("application/javascript"),
   ) { uri ->
     if (uri != null) {
       try {
-        val code = VercelApiGenerator.generateApiHandlerJs(firebaseProjectId, firestoreDbId)
+        val code = buildSelfContainedV5Js()
         context.contentResolver.openOutputStream(uri)?.use { out ->
           out.write(code.toByteArray(Charsets.UTF_8))
           out.flush()
         }
-        onShowNotice("Saved Vercel api/v5.js successfully!")
+        onShowNotice("Saved self-contained api/v5.js (with secrets + built-in Web Admin Panel)!")
       } catch (t: Throwable) {
         onShowNotice("Failed to save api/v5.js: ${t.localizedMessage ?: "Write error"}")
       }
@@ -174,19 +200,31 @@ internal fun AdminSecurityTab(
     globalConfig.vercelApiUrl,
     globalConfig.vercelRequestPass,
     globalConfig.vercelHmacKey,
+    vercelAdminSecrets.endpointUrl,
+    vercelAdminSecrets.requestPass,
+    vercelAdminSecrets.hmacSecret,
     vercelAdminSecrets.adminSecret,
+    vercelAdminSecrets.masterKey,
   ) {
-    if (globalConfig.vercelApiUrl.isNotBlank() && vercelUrlInput.isBlank()) {
-      vercelUrlInput = globalConfig.vercelApiUrl
+    val bestUrl = globalConfig.vercelApiUrl.ifBlank { vercelAdminSecrets.endpointUrl }
+    val bestReq = globalConfig.vercelRequestPass.ifBlank { vercelAdminSecrets.requestPass }
+    val bestHmac = globalConfig.vercelHmacKey.ifBlank { vercelAdminSecrets.hmacSecret }
+    val bestAdmin = vercelAdminSecrets.adminSecret
+    val bestMaster = vercelAdminSecrets.masterKey
+    if (bestUrl.isNotBlank() && vercelUrlInput.isBlank()) {
+      vercelUrlInput = bestUrl
     }
-    if (globalConfig.vercelRequestPass.isNotBlank() && vercelReqPassInput.isBlank()) {
-      vercelReqPassInput = globalConfig.vercelRequestPass
+    if (bestReq.isNotBlank() && vercelReqPassInput.isBlank()) {
+      vercelReqPassInput = bestReq
     }
-    if (globalConfig.vercelHmacKey.isNotBlank() && vercelHmacInput.isBlank()) {
-      vercelHmacInput = globalConfig.vercelHmacKey
+    if (bestHmac.isNotBlank() && vercelHmacInput.isBlank()) {
+      vercelHmacInput = bestHmac
     }
-    if (vercelAdminSecrets.adminSecret.isNotBlank() && vercelAdminSecretInput.isBlank()) {
-      vercelAdminSecretInput = vercelAdminSecrets.adminSecret
+    if (bestAdmin.isNotBlank() && vercelAdminSecretInput.isBlank()) {
+      vercelAdminSecretInput = bestAdmin
+    }
+    if (bestMaster.isNotBlank() && vercelMasterKeyInput.isBlank()) {
+      vercelMasterKeyInput = bestMaster
     }
   }
 
@@ -318,7 +356,7 @@ internal fun AdminSecurityTab(
         }
 
         Text(
-          text = "Offloads unlock & password checks to Vercel (zero Firebase quota burn). Download/copy api/v5.js + Env Vars to your Vercel project, deploy, then paste the URL below to Verify & Pin TLS across all V5 apps.",
+          text = "Zero-Env Auto-Setup: All 4 secrets, Firebase config & a Built-in Web Admin Panel are already embedded inside api/v5.js. Save/copy api/v5.js + vercel.json, deploy to Vercel (Private repo recommended), paste your URL below and tap Verify — the app automatically configures, pins TLS & seals vault passwords.",
           style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -337,9 +375,9 @@ internal fun AdminSecurityTab(
           }
           OutlinedButton(
             onClick = {
-              val js = VercelApiGenerator.generateApiHandlerJs(firebaseProjectId, firestoreDbId)
+              val js = buildSelfContainedV5Js()
               copyAdminText(context, "Vercel api/v5.js", js)
-              onShowNotice("Copied api/v5.js (${js.length} chars)!")
+              onShowNotice("Copied self-contained api/v5.js (${js.length} chars) with secrets + Admin Panel!")
             },
             shape = RoundedCornerShape(999.dp),
             border = BorderStroke(1.dp, ElectricCyan),
@@ -376,14 +414,14 @@ internal fun AdminSecurityTab(
                 firestoreDatabaseId = firestoreDbId,
               )
               copyAdminText(context, "Vercel Environment Variables", env)
-              onShowNotice("Copied Vercel Env Vars (paste into Vercel Project Settings)!")
+              onShowNotice("Copied optional Vercel Env Vars (already embedded inside api/v5.js)!")
             },
             shape = RoundedCornerShape(999.dp),
             border = BorderStroke(1.dp, RoyalGold),
             colors = ButtonDefaults.outlinedButtonColors(contentColor = RoyalGold),
             modifier = Modifier.weight(1f).height(44.dp).testTag("admin_vercel_copy_env_btn"),
           ) {
-            Text("Copy Env Vars", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold), maxLines = 1)
+            Text("Optional Env Vars", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold), maxLines = 1)
           }
         }
 
@@ -392,6 +430,7 @@ internal fun AdminSecurityTab(
           onValueChange = {
             vercelUrlInput = it
             onClearVercelVerifyMessages()
+            onSaveVercelDraft(it, vercelHmacInput, vercelReqPassInput, vercelAdminSecretInput, vercelMasterKeyInput)
           },
           singleLine = true,
           enabled = !vercelVerifyInProgress,
@@ -407,13 +446,20 @@ internal fun AdminSecurityTab(
           onValueChange = {
             vercelReqPassInput = it
             onClearVercelVerifyMessages()
+            onSaveVercelDraft(vercelUrlInput, vercelHmacInput, it, vercelAdminSecretInput, vercelMasterKeyInput)
           },
           singleLine = true,
           enabled = !vercelVerifyInProgress,
-          label = { Text("ARIYAN_REQUEST_PASS (App Gate Password)", fontSize = 11.sp) },
+          label = { Text("ARIYAN_REQUEST_PASS (Auto-Embedded in api/v5.js)", fontSize = 11.sp) },
           visualTransformation = if (showVercelSecrets) VisualTransformation.None else PasswordVisualTransformation(),
           trailingIcon = {
-            IconButton(onClick = { vercelReqPassInput = VercelApiGenerator.generateStrongPasscode(20) }) {
+            IconButton(
+              onClick = {
+                val next = VercelApiGenerator.generateStrongPasscode(20)
+                vercelReqPassInput = next
+                onSaveVercelDraft(vercelUrlInput, vercelHmacInput, next, vercelAdminSecretInput, vercelMasterKeyInput)
+              },
+            ) {
               Icon(AppIcons.AutoAwesome, contentDescription = "Generate Request Password", tint = ElectricCyan, modifier = Modifier.size(18.dp))
             }
           },
@@ -428,13 +474,20 @@ internal fun AdminSecurityTab(
           onValueChange = {
             vercelHmacInput = it
             onClearVercelVerifyMessages()
+            onSaveVercelDraft(vercelUrlInput, it, vercelReqPassInput, vercelAdminSecretInput, vercelMasterKeyInput)
           },
           singleLine = true,
           enabled = !vercelVerifyInProgress,
-          label = { Text("ARIYAN_HMAC_SECRET (64-Hex Signing Key)", fontSize = 11.sp) },
+          label = { Text("ARIYAN_HMAC_SECRET (Auto-Embedded in api/v5.js)", fontSize = 11.sp) },
           visualTransformation = if (showVercelSecrets) VisualTransformation.None else PasswordVisualTransformation(),
           trailingIcon = {
-            IconButton(onClick = { vercelHmacInput = VercelApiGenerator.generateHexSecret(32) }) {
+            IconButton(
+              onClick = {
+                val next = VercelApiGenerator.generateHexSecret(32)
+                vercelHmacInput = next
+                onSaveVercelDraft(vercelUrlInput, next, vercelReqPassInput, vercelAdminSecretInput, vercelMasterKeyInput)
+              },
+            ) {
               Icon(AppIcons.AutoAwesome, contentDescription = "Generate HMAC Secret", tint = ElectricCyan, modifier = Modifier.size(18.dp))
             }
           },
@@ -449,13 +502,20 @@ internal fun AdminSecurityTab(
           onValueChange = {
             vercelAdminSecretInput = it
             onClearVercelVerifyMessages()
+            onSaveVercelDraft(vercelUrlInput, vercelHmacInput, vercelReqPassInput, it, vercelMasterKeyInput)
           },
           singleLine = true,
           enabled = !vercelVerifyInProgress,
-          label = { Text("ARIYAN_ADMIN_SECRET (Admin Verify Key)", fontSize = 11.sp) },
+          label = { Text("ARIYAN_ADMIN_SECRET (Built-in Panel & Verify Key)", fontSize = 11.sp) },
           visualTransformation = if (showVercelSecrets) VisualTransformation.None else PasswordVisualTransformation(),
           trailingIcon = {
-            IconButton(onClick = { vercelAdminSecretInput = VercelApiGenerator.generateStrongPasscode(22) }) {
+            IconButton(
+              onClick = {
+                val next = VercelApiGenerator.generateStrongPasscode(22)
+                vercelAdminSecretInput = next
+                onSaveVercelDraft(vercelUrlInput, vercelHmacInput, vercelReqPassInput, next, vercelMasterKeyInput)
+              },
+            ) {
               Icon(AppIcons.AutoAwesome, contentDescription = "Generate Admin Secret", tint = RoyalGold, modifier = Modifier.size(18.dp))
             }
           },
@@ -467,13 +527,22 @@ internal fun AdminSecurityTab(
 
         OutlinedTextField(
           value = vercelMasterKeyInput,
-          onValueChange = { vercelMasterKeyInput = it },
+          onValueChange = {
+            vercelMasterKeyInput = it
+            onSaveVercelDraft(vercelUrlInput, vercelHmacInput, vercelReqPassInput, vercelAdminSecretInput, it)
+          },
           singleLine = true,
           enabled = !vercelVerifyInProgress,
-          label = { Text("ARIYAN_VAULT_MASTER_KEY (Vercel Env Only — Never Saved in App)", fontSize = 10.5.sp) },
+          label = { Text("ARIYAN_VAULT_MASTER_KEY (Auto-Embedded in api/v5.js Only)", fontSize = 10.5.sp) },
           visualTransformation = if (showVercelSecrets) VisualTransformation.None else PasswordVisualTransformation(),
           trailingIcon = {
-            IconButton(onClick = { vercelMasterKeyInput = VercelApiGenerator.generateHexSecret(32) }) {
+            IconButton(
+              onClick = {
+                val next = VercelApiGenerator.generateHexSecret(32)
+                vercelMasterKeyInput = next
+                onSaveVercelDraft(vercelUrlInput, vercelHmacInput, vercelReqPassInput, vercelAdminSecretInput, next)
+              },
+            ) {
               Icon(AppIcons.AutoAwesome, contentDescription = "Generate Master Key", tint = NeonEmerald, modifier = Modifier.size(18.dp))
             }
           },
@@ -512,8 +581,13 @@ internal fun AdminSecurityTab(
         }
 
         AnimatedVisibility(visible = !vercelVerifyMessage.isNullOrBlank()) {
+          val isRunning = vercelVerifyInProgress || vercelVerifyOk == null
           val ok = vercelVerifyOk == true
-          val accent = if (ok) NeonEmerald else SignalCrimson
+          val accent = when {
+            isRunning -> ElectricCyan
+            ok -> NeonEmerald
+            else -> SignalCrimson
+          }
           Surface(
             color = accent.copy(alpha = 0.14f),
             shape = RoundedCornerShape(10.dp),
@@ -525,12 +599,16 @@ internal fun AdminSecurityTab(
               verticalAlignment = Alignment.CenterVertically,
               horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-              Icon(
-                imageVector = if (ok) Icons.Default.CheckCircle else AppIcons.ErrorOutline,
-                contentDescription = null,
-                tint = accent,
-                modifier = Modifier.size(16.dp),
-              )
+              if (isRunning) {
+                CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp, color = accent)
+              } else {
+                Icon(
+                  imageVector = if (ok) Icons.Default.CheckCircle else AppIcons.ErrorOutline,
+                  contentDescription = null,
+                  tint = accent,
+                  modifier = Modifier.size(16.dp),
+                )
+              }
               Text(vercelVerifyMessage.orEmpty(), style = MaterialTheme.typography.labelSmall, color = accent)
             }
           }
@@ -543,6 +621,7 @@ internal fun AdminSecurityTab(
               vercelHmacInput,
               vercelReqPassInput,
               vercelAdminSecretInput,
+              vercelMasterKeyInput,
             )
           },
           enabled = !vercelVerifyInProgress,
@@ -553,9 +632,9 @@ internal fun AdminSecurityTab(
           if (vercelVerifyInProgress) {
             CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = OnRoyalGold)
             Spacer(modifier = Modifier.width(6.dp))
-            Text("Verifying & Pinning TLS…", style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold))
+            Text("Auto-Setup & Pinning TLS…", style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold))
           } else {
-            Text("Verify & Pin TLS", style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold))
+            Text("Verify, Auto-Setup & Pin TLS", style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold))
           }
         }
       }

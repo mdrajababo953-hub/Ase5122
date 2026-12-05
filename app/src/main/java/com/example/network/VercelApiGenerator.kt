@@ -69,16 +69,41 @@ object VercelApiGenerator {
     """.trimMargin() + "\n"
   }
 
+  private fun xorHexEncode(plain: String, maskBytes: ByteArray): String {
+    val src = plain.trim().toByteArray(Charsets.UTF_8)
+    if (src.isEmpty() || maskBytes.isEmpty()) return ""
+    val out = ByteArray(src.size)
+    for (i in src.indices) {
+      out[i] = (src[i].toInt() xor maskBytes[i % maskBytes.size].toInt()).toByte()
+    }
+    return out.joinToString("") { "%02x".format(it) }
+  }
+
   fun generateApiHandlerJs(
     firestoreProjectId: String,
     firestoreDatabaseId: String,
+    hmacSecret: String = "",
+    requestPass: String = "",
+    adminSecret: String = "",
+    masterKey: String = "",
+    allowedCertSha256: String = "",
   ): String {
     val safeProjectId = firestoreProjectId.trim().replace("\"", "")
     val safeDbId = firestoreDatabaseId.trim().replace("\"", "")
+    val maskBytes = ByteArray(16).also { secureRandom.nextBytes(it) }
+    val maskHex = maskBytes.joinToString("") { "%02x".format(it) }
+    val encHmac = xorHexEncode(hmacSecret, maskBytes)
+    val encReqPass = xorHexEncode(requestPass, maskBytes)
+    val encAdmin = xorHexEncode(adminSecret, maskBytes)
+    val encMaster = xorHexEncode(masterKey, maskBytes)
+    val encCerts = xorHexEncode(allowedCertSha256.lowercase(), maskBytes)
+
     return """
-      |// ARIYAN GLORY PRO V5 — Vercel Serverless Security Gateway (api/v5.js)
+      |// ARIYAN GLORY PRO V5 — Self-Contained Vercel Serverless Gateway & Web Admin Panel (api/v5.js)
       |// Zero external npm dependencies (Node 18+ / 20+ native crypto & fetch).
       |// Place this file at `api/v5.js` in your Vercel project root alongside `vercel.json`.
+      |// All 4 gateway secrets + Firebase IDs are pre-embedded below (no manual Vercel Env Vars required).
+      |// If you set Vercel Environment Variables, they automatically override the embedded defaults.
       |
       |const crypto = require('node:crypto');
       |
@@ -86,6 +111,55 @@ object VercelApiGenerator {
       |const MAX_CLOCK_SKEW_MS = 90_000;
       |const DEFAULT_PROJECT_ID = "$safeProjectId";
       |const DEFAULT_DB_ID = "$safeDbId";
+      |const EMBEDDED_MASK_HEX = "$maskHex";
+      |const EMBEDDED_SECRETS = {
+      |  hmac: "$encHmac",
+      |  req: "$encReqPass",
+      |  admin: "$encAdmin",
+      |  master: "$encMaster",
+      |  certs: "$encCerts",
+      |};
+      |
+      |function decodeEmbeddedField(hexVal) {
+      |  if (!hexVal) return '';
+      |  try {
+      |    const buf = Buffer.from(String(hexVal), 'hex');
+      |    const mask = Buffer.from(EMBEDDED_MASK_HEX, 'hex');
+      |    if (buf.length === 0 || mask.length === 0) return '';
+      |    const out = Buffer.alloc(buf.length);
+      |    for (let i = 0; i < buf.length; i++) {
+      |      out[i] = buf[i] ^ mask[i % mask.length];
+      |    }
+      |    return out.toString('utf8').trim();
+      |  } catch {
+      |    return '';
+      |  }
+      |}
+      |
+      |function resolveRuntimeConfig() {
+      |  const envHmac = (process.env.ARIYAN_HMAC_SECRET || '').trim();
+      |  const envReq = (process.env.ARIYAN_REQUEST_PASS || '').trim();
+      |  const envAdmin = (process.env.ARIYAN_ADMIN_SECRET || '').trim();
+      |  const envMaster = (process.env.ARIYAN_VAULT_MASTER_KEY || '').trim();
+      |  const envCerts = (process.env.ARIYAN_ALLOWED_CERT_SHA256 || '').trim();
+      |
+      |  const hmacSecret = envHmac || decodeEmbeddedField(EMBEDDED_SECRETS.hmac);
+      |  const requestPass = envReq || decodeEmbeddedField(EMBEDDED_SECRETS.req);
+      |  const adminSecret = envAdmin || decodeEmbeddedField(EMBEDDED_SECRETS.admin);
+      |  const masterKey = envMaster || decodeEmbeddedField(EMBEDDED_SECRETS.master);
+      |  const allowedCertsRaw = envCerts || decodeEmbeddedField(EMBEDDED_SECRETS.certs);
+      |
+      |  const usingEnv = Boolean(envHmac && envReq && envAdmin && envMaster);
+      |  const usingEmbedded = Boolean(!usingEnv && hmacSecret && requestPass && adminSecret && masterKey);
+      |  return {
+      |    hmacSecret,
+      |    requestPass,
+      |    adminSecret,
+      |    masterKey,
+      |    allowedCertsRaw,
+      |    configSource: usingEnv ? 'vercel_env' : (usingEmbedded ? 'embedded_auto' : 'incomplete'),
+      |  };
+      |}
       |
       |// Short-lived in-memory replay cache per warm lambda instance
       |const usedNonces = new Map();
@@ -259,31 +333,90 @@ object VercelApiGenerator {
       |  return raw ? JSON.parse(raw) : {};
       |}
       |
+      |function renderBuiltInAdminHtml(cfg) {
+      |  const projectId = (process.env.FIRESTORE_PROJECT_ID || DEFAULT_PROJECT_ID).trim() || '(unset)';
+      |  const dbId = (process.env.FIRESTORE_DB_ID || DEFAULT_DB_ID || '(default)').trim();
+      |  const ready = Boolean(cfg.hmacSecret && cfg.requestPass && cfg.adminSecret && cfg.masterKey);
+      |  const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+      |  return '<!doctype html><html lang="en"><head><meta charset="utf-8"/>' +
+      |    '<meta name="viewport" content="width=device-width,initial-scale=1"/>' +
+      |    '<title>ARIYAN V5 Shield · API Admin Panel</title>' +
+      |    '<style>' +
+      |    'body{margin:0;background:#070b14;color:#eef2ff;font-family:system-ui,-apple-system,sans-serif;padding:20px;}' +
+      |    '.wrap{max-width:620px;margin:0 auto;display:grid;gap:14px;}' +
+      |    '.card{background:#0f172a;border:1px solid rgba(250,204,21,.28);border-radius:16px;padding:16px;}' +
+      |    '.row{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:6px 0;border-bottom:1px solid rgba(148,163,184,.12);font-size:13px;}' +
+      |    '.row:last-child{border-bottom:none;}' +
+      |    '.badge{padding:4px 10px;border-radius:999px;font-weight:700;font-size:11px;background:' + (ready ? 'rgba(16,185,129,.18);color:#34d399;border:1px solid #10b981;' : 'rgba(244,63,94,.18);color:#fb7185;border:1px solid #f43f5e;') + '}' +
+      |    'h1{margin:0;font-size:18px;color:#facc15;} .muted{color:#94a3b8;font-size:12px;margin:6px 0 0;}' +
+      |    'input,button{width:100%;box-sizing:border-box;border-radius:10px;padding:11px 12px;font-size:13px;margin-top:8px;}' +
+      |    'input{background:#020617;color:#f8fafc;border:1px solid #334155;}' +
+      |    'button{background:#facc15;color:#111827;border:none;font-weight:800;cursor:pointer;}' +
+      |    'button:disabled{opacity:.6;} pre{background:#020617;border:1px solid #1e293b;border-radius:10px;padding:10px;font-size:11.5px;overflow:auto;color:#38bdf8;white-space:pre-wrap;}' +
+      |    '</style></head><body><div class="wrap">' +
+      |    '<div class="card"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">' +
+      |    '<h1>ARIYAN V5 API ADMIN PANEL</h1><span class="badge">' + (ready ? 'ARMED & READY' : 'SETUP NEEDED') + '</span></div>' +
+      |    '<p class="muted">Self-contained Serverless Gateway running inside api/v5.js. Open your Android App Admin Panel → Security and tap Verify to pin TLS automatically.</p></div>' +
+      |    '<div class="card">' +
+      |    '<div class="row"><span>Service</span><strong>ARIYAN_V5_SHIELD</strong></div>' +
+      |    '<div class="row"><span>Config Source</span><strong>' + esc(cfg.configSource) + '</strong></div>' +
+      |    '<div class="row"><span>Master Vault Key</span><strong>' + (cfg.masterKey ? 'READY' : 'MISSING') + '</strong></div>' +
+      |    '<div class="row"><span>Firebase Project</span><strong>' + esc(projectId) + '</strong></div>' +
+      |    '<div class="row"><span>Firestore DB</span><strong>' + esc(dbId) + '</strong></div>' +
+      |    '<div class="row"><span>Min App Version</span><strong>V' + MIN_VERSION_CODE + '</strong></div>' +
+      |    '</div>' +
+      |    '<div class="card"><strong>Admin Diagnostics Console</strong>' +
+      |    '<p class="muted">Enter ARIYAN_ADMIN_SECRET to inspect live Firestore vault, global TLS pin status, or lookup a Device/VIP key.</p>' +
+      |    '<input id="sec" type="password" placeholder="ARIYAN_ADMIN_SECRET"/>' +
+      |    '<input id="dev" type="text" placeholder="Optional: Device ID (64-hex) to inspect"/>' +
+      |    '<input id="vip" type="text" placeholder="Optional: VIP Key ID to inspect"/>' +
+      |    '<button id="btn">Verify & Load Live Status</button>' +
+      |    '<pre id="out" style="display:none"></pre></div></div>' +
+      |    '<script>document.getElementById("btn").onclick=async function(){' +
+      |    'const b=this,o=document.getElementById("out");b.disabled=true;o.style.display="block";o.textContent="Checking...";' +
+      |    'try{const r=await fetch("?op=panel-status",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({' +
+      |    'op:"panel-status",adminSecret:document.getElementById("sec").value.trim(),' +
+      |    'deviceId:document.getElementById("dev").value.trim(),vipKeyId:document.getElementById("vip").value.trim()})});' +
+      |    'const j=await r.json();o.textContent=JSON.stringify(j,null,2);}catch(e){o.textContent="Error: "+e.message;}finally{b.disabled=false;}};</script>' +
+      |    '</body></html>';
+      |}
+      |
       |module.exports = async function handler(req, res) {
       |  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-      |  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      |  const cfg = resolveRuntimeConfig();
+      |  const { hmacSecret, requestPass, adminSecret, masterKey, allowedCertsRaw, configSource } = cfg;
       |
       |  if (req.method === 'GET') {
+      |    const wantsJson = (req.query && req.query.format === 'json') ||
+      |      !String((req.headers && req.headers.accept) || '').includes('text/html');
+      |    if (!wantsJson) {
+      |      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      |      return res.status(200).send(renderBuiltInAdminHtml(cfg));
+      |    }
+      |    res.setHeader('Content-Type', 'application/json; charset=utf-8');
       |    return res.status(200).json({
       |      ok: true,
       |      service: 'ARIYAN_V5_SHIELD',
       |      minVersionCode: MIN_VERSION_CODE,
+      |      secretsConfigured: Boolean(hmacSecret && requestPass && adminSecret && masterKey),
+      |      masterKeyReady: Boolean(masterKey),
+      |      configSource,
+      |      projectId: (process.env.FIRESTORE_PROJECT_ID || DEFAULT_PROJECT_ID).trim(),
+      |      dbId: (process.env.FIRESTORE_DB_ID || DEFAULT_DB_ID || '(default)').trim(),
       |      ts: Date.now(),
       |    });
       |  }
+      |
+      |  res.setHeader('Content-Type', 'application/json; charset=utf-8');
       |  if (req.method !== 'POST') {
       |    return res.status(405).json({ ok: false, error: 'Method not allowed' });
       |  }
-      |
-      |  const hmacSecret = (process.env.ARIYAN_HMAC_SECRET || '').trim();
-      |  const requestPass = (process.env.ARIYAN_REQUEST_PASS || '').trim();
-      |  const adminSecret = (process.env.ARIYAN_ADMIN_SECRET || '').trim();
-      |  const masterKey = (process.env.ARIYAN_VAULT_MASTER_KEY || '').trim();
       |
       |  if (!hmacSecret || !requestPass || !adminSecret || !masterKey) {
       |    return res.status(503).json({
       |      ok: false,
       |      masterKeyReady: Boolean(masterKey),
+      |      configSource,
       |      error: 'Server environment secrets incomplete.',
       |    });
       |  }
@@ -296,6 +429,64 @@ object VercelApiGenerator {
       |  }
       |
       |  const op = String((req.query && req.query.op) || body.op || '').trim();
+      |
+      |  if (op === 'panel-status') {
+      |    const suppliedAdmin = String(body.adminSecret || '').trim();
+      |    if (!safeEqual(sha256Hex('ARIYAN_V5_ADMIN|' + suppliedAdmin), sha256Hex('ARIYAN_V5_ADMIN|' + adminSecret))) {
+      |      return res.status(403).json({ ok: false, error: 'Admin secret mismatch' });
+      |    }
+      |    const globalDoc = await fetchFirestoreDoc('v5_app_config', 'global').catch(() => null);
+      |    const vaultDoc = await fetchFirestoreDoc('v5_vercel_vault', 'secrets').catch(() => null);
+      |    let vaultUnsealable = false;
+      |    let vaultVersion = Number((vaultDoc && vaultDoc.vaultVersion) || 0);
+      |    if (vaultDoc && vaultDoc.sealedVaultBlob) {
+      |      try {
+      |        const dec = unsealWithMaster(masterKey, String(vaultDoc.sealedVaultBlob));
+      |        vaultUnsealable = Boolean(dec && (dec.freePass || dec.vipPass));
+      |      } catch {
+      |        vaultUnsealable = false;
+      |      }
+      |    }
+      |    const lookupDeviceId = String(body.deviceId || '').trim();
+      |    const blockedDoc = lookupDeviceId
+      |      ? await fetchFirestoreDoc('v5_blocked_devices', lookupDeviceId).catch(() => null)
+      |      : null;
+      |    const lookupVipKey = String(body.vipKeyId || '').trim();
+      |    const vipDoc = lookupVipKey
+      |      ? await fetchFirestoreDoc('v5_vip_keys', lookupVipKey).catch(() => null)
+      |      : null;
+      |    return res.status(200).json({
+      |      ok: true,
+      |      configSource,
+      |      minVersionCode: MIN_VERSION_CODE,
+      |      globalConfig: globalDoc ? {
+      |        vercelApiUrl: globalDoc.vercelApiUrl || '',
+      |        tlsPinned: Boolean(globalDoc.vercelCertPins),
+      |        freeVaultVersion: Number(globalDoc.freeVaultVersion || 0),
+      |        vipVaultVersion: Number(globalDoc.vipVaultVersion || 0),
+      |        maintenanceMode: Boolean(globalDoc.maintenanceMode),
+      |      } : null,
+      |      vercelVault: {
+      |        sealedPresent: Boolean(vaultDoc && vaultDoc.sealedVaultBlob),
+      |        vaultVersion,
+      |        masterKeyUnsealOk: vaultUnsealable,
+      |      },
+      |      deviceCheck: lookupDeviceId ? {
+      |        deviceId: lookupDeviceId,
+      |        blocked: Boolean(blockedDoc && blockedDoc.blocked === true),
+      |        reason: blockedDoc ? (blockedDoc.reason || '') : '',
+      |      } : null,
+      |      vipKeyCheck: lookupVipKey ? {
+      |        vipKeyId: lookupVipKey,
+      |        exists: Boolean(vipDoc),
+      |        active: Boolean(vipDoc && vipDoc.active === true && vipDoc.deleted !== true),
+      |        usedCount: Number((vipDoc && vipDoc.usedCount) || 0),
+      |        maxUsers: Number((vipDoc && vipDoc.maxUsers) || 1),
+      |      } : null,
+      |      ts: Date.now(),
+      |    });
+      |  }
+      |
       |  const versionCode = Number(req.headers['x-ariyan-version'] || body.versionCode || 0);
       |  const ts = Number(req.headers['x-ariyan-ts'] || body.ts || 0);
       |  const nonce = String(req.headers['x-ariyan-nonce'] || body.nonce || '').trim();
@@ -338,6 +529,7 @@ object VercelApiGenerator {
       |      serverTs,
       |      masterKeyReady: masterReady,
       |      requestPassMatched: reqPassMatched,
+      |      configSource,
       |      sig: respSig,
       |    });
       |  }
@@ -396,7 +588,7 @@ object VercelApiGenerator {
       |    if (!safeEqual(clientReqPass, requestPass)) {
       |      return res.status(403).json({ ok: false, code: 'BAD_REQ_PASS', error: 'Invalid Request Gate password' });
       |    }
-      |    const allowedCerts = (process.env.ARIYAN_ALLOWED_CERT_SHA256 || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+      |    const allowedCerts = allowedCertsRaw.split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
       |    if (allowedCerts.length > 0 && (!apkCertSha256 || !allowedCerts.includes(apkCertSha256))) {
       |      return res.status(403).json({ ok: false, code: 'CERT_REJECTED', error: 'Re-signed APK rejected by server' });
       |    }

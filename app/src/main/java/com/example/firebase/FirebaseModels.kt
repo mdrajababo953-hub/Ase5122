@@ -188,6 +188,7 @@ data class VercelAdminSecrets(
   val hmacSecret: String = "",
   val requestPass: String = "",
   val adminSecret: String = "",
+  val masterKey: String = "",
 )
 
 @Keep

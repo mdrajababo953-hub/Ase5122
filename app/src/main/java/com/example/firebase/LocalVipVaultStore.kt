@@ -210,6 +210,52 @@ class LocalVipVaultStore(context: Context) {
     HardwareCryptoVault.deleteSlot(appContext, SLOT_VIP_ARCHIVE_SECRET)
   }
 
+  fun saveAdminVercelDraft(deviceId: String, draft: VercelAdminSecrets) {
+    if (deviceId.isBlank()) return
+    val json = JSONObject().apply {
+      put("endpointUrl", draft.endpointUrl.trim())
+      put("certPinsCsv", draft.certPinsCsv.trim())
+      put("hmacSecret", draft.hmacSecret.trim())
+      put("requestPass", draft.requestPass.trim())
+      put("adminSecret", draft.adminSecret.trim())
+      put("masterKey", draft.masterKey.trim())
+    }.toString()
+    HardwareCryptoVault.writeSealedBytes(
+      context = appContext,
+      slotFileName = SLOT_ADMIN_VERCEL_DRAFT,
+      aadString = vaultAad(deviceId, SLOT_ADMIN_VERCEL_DRAFT),
+      plainBytes = json.toByteArray(Charsets.UTF_8),
+    )
+  }
+
+  fun loadAdminVercelDraft(deviceId: String): VercelAdminSecrets? {
+    if (deviceId.isBlank()) return null
+    val raw = HardwareCryptoVault.readSealedBytes(
+      context = appContext,
+      slotFileName = SLOT_ADMIN_VERCEL_DRAFT,
+      aadString = vaultAad(deviceId, SLOT_ADMIN_VERCEL_DRAFT),
+    ) ?: return null
+    return try {
+      val text = String(raw, Charsets.UTF_8)
+      raw.fill(0)
+      val obj = JSONObject(text)
+      VercelAdminSecrets(
+        endpointUrl = obj.optString("endpointUrl", ""),
+        certPinsCsv = obj.optString("certPinsCsv", ""),
+        hmacSecret = obj.optString("hmacSecret", ""),
+        requestPass = obj.optString("requestPass", ""),
+        adminSecret = obj.optString("adminSecret", ""),
+        masterKey = obj.optString("masterKey", ""),
+      )
+    } catch (_: Throwable) {
+      null
+    }
+  }
+
+  fun clearAdminVercelDraft() {
+    HardwareCryptoVault.deleteSlot(appContext, SLOT_ADMIN_VERCEL_DRAFT)
+  }
+
   fun saveGlobalConfig(config: GlobalAppConfigRecord) {
     val obj = JSONObject().apply {
       put("maintenanceMode", config.maintenanceMode)
@@ -457,6 +503,7 @@ class LocalVipVaultStore(context: Context) {
     private const val SLOT_VIP_GRANT = "g_s5.bin"
     private const val SLOT_FREE_ARCHIVE_SECRET = "f_s5.bin"
     private const val SLOT_VIP_ARCHIVE_SECRET = "v_s5.bin"
+    private const val SLOT_ADMIN_VERCEL_DRAFT = "av5_d.bin"
 
     private const val K_CONFIG_JSON = "cached_config_json"
     private const val K_CONFIG_FETCHED_MS = "cached_config_ms"

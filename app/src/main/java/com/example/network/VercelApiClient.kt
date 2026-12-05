@@ -271,8 +271,12 @@ object VercelApiClient {
         val rawBody = resp.body?.string().orEmpty()
         val json = runCatching { JSONObject(rawBody) }.getOrNull()
         if (!resp.isSuccessful || json == null) {
-          val errMsg = json?.optString("error")?.takeIf { it.isNotBlank() }
-            ?: "Vercel server error (${resp.code})"
+          val rawErr = json?.optString("error")?.takeIf { it.isNotBlank() }.orEmpty()
+          val errMsg = if (resp.code == 503 || rawErr.contains("incomplete", ignoreCase = true)) {
+            "এই লিংকে পুরানো বা Secret-বিহীন api/v5.js চালু আছে। উপর থেকে নতুন 'Save / Copy api/v5.js' নিয়ে Vercel-এ আপলোড করুন (সব Secret ও Admin Panel এখন ফাইলের ভিতরেই অটো-যুক্ত থাকে), তারপর Verify দিন।"
+          } else {
+            rawErr.ifBlank { "Vercel server error (${resp.code})" }
+          }
           return VercelVerifyResult(ok = false, message = errMsg)
         }
         val okFlag = json.optBoolean("ok", false)

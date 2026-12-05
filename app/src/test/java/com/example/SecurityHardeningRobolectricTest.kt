@@ -246,13 +246,33 @@ class SecurityHardeningRobolectricTest {
 
   @Test
   fun `vercel api generator produces valid v5 handler, config, and env checklist`() {
-    val js = VercelApiGenerator.generateApiHandlerJs("demo-project", "custom-db")
+    val hmac = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+    val reqPass = "ReqPass@V5Shield99"
+    val adminSecret = "AdminSecret#V5Shield"
+    val masterKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+    val js = VercelApiGenerator.generateApiHandlerJs(
+      firestoreProjectId = "demo-project",
+      firestoreDatabaseId = "custom-db",
+      hmacSecret = hmac,
+      requestPass = reqPass,
+      adminSecret = adminSecret,
+      masterKey = masterKey,
+    )
     assertTrue(js.contains("const MIN_VERSION_CODE = 5"))
     assertTrue(js.contains("v5_blocked_devices"))
     assertTrue(js.contains("v5_vip_keys"))
     assertTrue(js.contains("v5_vercel_vault"))
+    assertTrue(js.contains("resolveRuntimeConfig"))
+    assertTrue(js.contains("renderBuiltInAdminHtml"))
+    assertTrue(js.contains("op === 'panel-status'"))
     assertTrue(js.contains("demo-project"))
     assertTrue(js.contains("custom-db"))
+    // Secrets are XOR-masked rather than emitted as raw plaintext strings
+    assertFalse(js.contains(hmac))
+    assertFalse(js.contains(reqPass))
+    assertFalse(js.contains(adminSecret))
+    assertFalse(js.contains(masterKey))
 
     val vercelJson = VercelApiGenerator.generateVercelJson()
     assertTrue(vercelJson.contains("api/v5.js"))
